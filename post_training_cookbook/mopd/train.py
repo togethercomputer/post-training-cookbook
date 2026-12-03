@@ -50,7 +50,7 @@ from post_training_cookbook.mopd.distill import Completion, build_distillation_s
 from post_training_cookbook.mopd.domains import Domain, load_splits
 from post_training_cookbook.mopd.evaluate import EvalItem, build_eval_items, evaluate_session
 from post_training_cookbook.mopd.teachers import open_teacher, score_with_generator, score_with_trainer
-from post_training_cookbook.multi_lora import model_resource, resolve_base_model
+from post_training_cookbook.multi_lora import create_session_when_free, model_resource, resolve_base_model
 from post_training_cookbook.run_artifacts import Run, checkpoint_if_due, latest_checkpoint_ref, log_step, track_run
 from post_training_cookbook.samples import make_prompt
 
@@ -461,7 +461,8 @@ def train_student(
 
     score: ScoreFn = score_with_generator if config.teacher_scoring == "generator" else score_with_trainer
     total_steps = config.num_steps
-    student = resources.create_session(
+    student = create_session_when_free(
+        resources,
         display_name=config.wandb_run_name or "mopd-student",
         resume_from_checkpoint_id=config.resume_from_checkpoint_id,
         load_optimizer=config.load_optimizer,

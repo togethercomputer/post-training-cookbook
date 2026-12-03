@@ -64,9 +64,9 @@ def test_eval_session_creation_waits_out_a_full_resource(monkeypatch):
     import httpx
     from together import RateLimitError
 
-    from post_training_cookbook.mopd import evaluate
+    from post_training_cookbook import multi_lora
 
-    monkeypatch.setattr(evaluate.time, "sleep", lambda s: None)
+    monkeypatch.setattr(multi_lora.time, "sleep", lambda s: None)
     resource = FakeResource(answer=[])
     calls = {"n": 0}
     original = resource.create_session
@@ -79,7 +79,7 @@ def test_eval_session_creation_waits_out_a_full_resource(monkeypatch):
         return original(**kwargs)
 
     resource.create_session = flaky
-    session = evaluate._create_session_when_free(resource, display_name="eval-x")
+    session = multi_lora.create_session_when_free(resource, display_name="eval-x")
     assert calls["n"] == 3 and session.create_kwargs["display_name"] == "eval-x"
 
 

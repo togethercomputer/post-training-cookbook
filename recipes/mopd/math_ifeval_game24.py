@@ -1,28 +1,21 @@
-"""Multi-teacher on-policy distillation (MOPD) of three GRPO experts into one student, on one model resource.
+"""Multi-teacher on-policy distillation (MOPD) comparing two student learning rates on one model resource.
 
 A single GRPO run on several domains lets them compete for the same updates. MOPD trains one
-expert per domain instead, then distills them into one student: the student answers prompts from
-every domain, and each answer is scored token by token by the expert for that prompt's domain.
-Every expert, teacher and the student is a LoRA session on the same Qwen3.8-27B resource.
+expert per domain instead, then distills them into student models: each student answers prompts
+from every domain, and each answer is scored token by token by the expert for that prompt's domain.
+Every expert, teacher and student is a LoRA session on the same Qwen3.8-27B resource (3 frozen
+teachers + 2 concurrent students = 5 sessions, matching Qwen3.8-27B's session cap).
 
 1. Experts: one GRPO expert each for math (DeepMath-103K), instruction following (AllenAI
    RLVR-IFEval) and Game of 24, trained concurrently. Each saves a training checkpoint every 10
    steps and at the end.
-2. Fusion: a fresh student plus one frozen teacher session per domain, started from the experts'
-   final training checkpoints. Each step the student samples 4 answers to 16 prompts per domain,
-   the routed teacher scores every token with ``prompt_logprobs``, and the student trains on the
-   per-token reverse KL with the importance-sampling loss, each token's advantage clipped to ±5.
-3. Evaluation: every model on every domain's held-out test split (500 / 464 / 362 prompts), greedy.
-
-Our run (made before the ±5 advantage clip was added; set ``advantage_clip=None`` in
-``student_config`` to reproduce it exactly): the student scored 77.8 / 92.9 / 89.5 on math /
-instruction following / Game of 24, within 1.5 points of each expert on its own domain (79.0 /
-94.4 / 90.3), against 54.2 / 80.6 / 72.1 for the base model. The IFEval expert learned to game one
-constraint ("the letter e should appear 3 times" answered with ``e e e``) and the student
-inherited it; read your experts' outputs before you distill them. Estimated time and cost at
-$72/h: experts about 62 minutes, fusion about 33 and evaluation about 6, about $122 in all. (Our
-run shared the resource with other jobs, so these scale its measured times by this recipe's share
-of the work.)
+2. Fusion: one frozen teacher session per domain, shared by two concurrent student sessions at
+   different learning rates (`STUDENT_LEARNING_RATES`). Each step a student samples 4 answers to
+   16 prompts per domain, the routed teacher scores every token with ``prompt_logprobs``, and the
+   student trains on the per-token reverse KL with the importance-sampling loss, each token's
+   advantage clipped to ±5.
+3. Evaluation: base model, every expert, and every student on each domain's held-out test split
+   (500 / 464 / 362 prompts), greedy.
 
 Requires TOGETHER_API_KEY. The resource is stopped when the script exits, even on error.
 
@@ -31,6 +24,7 @@ Run: uv run python recipes/mopd/math_ifeval_game24.py
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -42,7 +36,7 @@ from post_training_cookbook.mopd.config import MOPDConfig
 from post_training_cookbook.mopd.domains import default_domains
 from post_training_cookbook.mopd.evaluate import evaluate_test_splits
 from post_training_cookbook.mopd.experts import expert_configs, train_experts
-from post_training_cookbook.mopd.train import train
+from post_training_cookbook.mopd.train import teacher_sessions, train_student
 from post_training_cookbook.multi_lora import model_resource
 
 load_dotenv(override=True)
@@ -54,6 +48,8 @@ WANDB_PROJECT = os.environ.get("WANDB_PROJECT")
 # settings from a checkpoint, so experts and teachers must share these.
 LORA_RANK, LORA_ALPHA = 32, 64
 MAX_MODEL_LENGTH, MAX_PROMPT_LENGTH, MAX_SAMPLE_TOKENS = 4096, 1024, 2048
+# Two student LRs trained concurrently against the same 3 frozen teachers (5 sessions total).
+STUDENT_LEARNING_RATES = (5e-5, 2e-4)
 
 # math (DeepMath-103K), ifeval (RLVR-IFEval) and game24, zero-shot, with disjoint train/test splits.
 DOMAINS = default_domains()
@@ -83,7 +79,13 @@ expert = GRPOConfig(
 )
 
 
-def student_config(model_resources_id: str, teacher_checkpoints: dict[str, str]) -> MOPDConfig:
+def student_config(
+    model_resources_id: str,
+    teacher_checkpoints: dict[str, str],
+    *,
+    learning_rate: float,
+    label: str,
+) -> MOPDConfig:
     return MOPDConfig(
         model_resources_id=model_resources_id,
         teacher_checkpoints=teacher_checkpoints,
@@ -94,7 +96,7 @@ def student_config(model_resources_id: str, teacher_checkpoints: dict[str, str])
         num_steps=50,
         prompts_per_domain=16,
         samples_per_prompt=4,
-        learning_rate=5e-5,
+        learning_rate=learning_rate,
         max_model_length=MAX_MODEL_LENGTH,
         max_prompt_length=MAX_PROMPT_LENGTH,
         max_sample_tokens=MAX_SAMPLE_TOKENS,
@@ -103,7 +105,7 @@ def student_config(model_resources_id: str, teacher_checkpoints: dict[str, str])
         timeout=1200.0,
         wandb_project=WANDB_PROJECT,
         wandb_group=RUN_PREFIX,
-        wandb_run_name=f"{RUN_PREFIX}-student",
+        wandb_run_name=f"{RUN_PREFIX}-{label}",
     )
 
 
@@ -123,11 +125,35 @@ if __name__ == "__main__":
             raise SystemExit(f"expert runs failed: {failed}")
         teachers = {domain.name: experts[domain.name].training_checkpoint_id for domain in DOMAINS}
 
-        # 2. Fusion: the student plus one frozen teacher session per domain.
-        student = train(student_config(rid, teachers), DOMAINS)
+        # 2. Fusion: open the 3 frozen teachers once, then distill both students concurrently.
+        student_cfgs = {
+            (label := f"student-lr{lr:.0e}"): student_config(rid, teachers, learning_rate=lr, label=label)
+            for lr in STUDENT_LEARNING_RATES
+        }
+        with teacher_sessions(resources, next(iter(student_cfgs.values()))) as teacher_map:
+            with ThreadPoolExecutor(max_workers=len(student_cfgs)) as pool:
+                futures = {
+                    label: pool.submit(train_student, cfg, DOMAINS, resources, teacher_map)
+                    for label, cfg in student_cfgs.items()
+                }
+                students = {}
+                student_errors = {}
+                for label, future in futures.items():
+                    if (exc := future.exception()) is not None:
+                        student_errors[label] = f"{type(exc).__name__}: {exc}"
+                    else:
+                        students[label] = future.result()
+        if student_errors:
+            print(f"[mopd] student runs failed: {student_errors}", flush=True)
+        if not students:
+            raise SystemExit(f"all student runs failed: {student_errors}")
 
         # 3. Every model on every domain's test split.
-        models = {"base": None, **teachers, "student": student.training_checkpoint_id}
+        models = {
+            "base": None,
+            **teachers,
+            **{label: result.training_checkpoint_id for label, result in students.items()},
+        }
         summaries = evaluate_test_splits(
             resources,
             models,
@@ -141,7 +167,9 @@ if __name__ == "__main__":
         )
 
     (Path("runs") / f"{RUN_PREFIX}-eval" / "summary.json").write_text(json.dumps(summaries, indent=2))
-    print(f"\n{'model':<10}" + "".join(f"{d.name:>10}" for d in DOMAINS))
+    col = max(10, *(len(label) for label in summaries)) + 2
+    print(f"\n{'model':<{col}}" + "".join(f"{d.name:>10}" for d in DOMAINS))
     for label, by_domain in summaries.items():
-        print(f"{label:<10}" + "".join(f"{by_domain[d.name]['accuracy']:>10.3f}" for d in DOMAINS))
-    print(f"Student run artifacts: {student.run_dir}; inference checkpoint: {student.inference_checkpoint_id}")
+        print(f"{label:<{col}}" + "".join(f"{by_domain[d.name]['accuracy']:>10.3f}" for d in DOMAINS))
+    for label, result in students.items():
+        print(f"{label}: artifacts={result.run_dir}; inference checkpoint={result.inference_checkpoint_id}")
