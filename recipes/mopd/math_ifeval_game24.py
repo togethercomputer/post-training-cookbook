@@ -30,6 +30,7 @@ Run: uv run python recipes/mopd/math_ifeval_game24.py
 """
 
 import json
+import os
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -44,8 +45,11 @@ from post_training_cookbook.mopd.experts import expert_configs, train_experts
 from post_training_cookbook.mopd.train import train
 from post_training_cookbook.multi_lora import model_resource
 
+load_dotenv(override=True)
+
 MODEL = "Qwen/Qwen3.8-27B"
 RUN_PREFIX = "mopd"
+WANDB_PROJECT = os.environ.get("WANDB_PROJECT")
 # Teachers are started from the experts' checkpoints, and a session doesn't inherit its LoRA
 # settings from a checkpoint, so experts and teachers must share these.
 LORA_RANK, LORA_ALPHA = 32, 64
@@ -74,7 +78,8 @@ expert = GRPOConfig(
     validation_interval=10,
     # A stuck operation raises after 20 min instead of waiting the 2 h default.
     timeout=1200.0,
-    wandb_project=None,
+    wandb_project=WANDB_PROJECT,
+    wandb_group=RUN_PREFIX,
 )
 
 
@@ -96,12 +101,13 @@ def student_config(model_resources_id: str, teacher_checkpoints: dict[str, str])
         enable_thinking=False,
         eval_interval=10,
         timeout=1200.0,
+        wandb_project=WANDB_PROJECT,
+        wandb_group=RUN_PREFIX,
         wandb_run_name=f"{RUN_PREFIX}-student",
     )
 
 
 if __name__ == "__main__":
-    load_dotenv(override=True)
     # One generator replica is enough: the sessions' training steps queue on the shared trainer,
     # and that, not sampling, sets the pace. On exit the resource is stopped with force=True.
     with model_resource(model=MODEL, num_generator_replicas=1) as resources:
