@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import pytest
 
@@ -12,6 +13,12 @@ from post_training_cookbook.distillation import evaluate, train
 from post_training_cookbook.distillation.config import DistillConfig
 from post_training_cookbook.distillation.evaluate import EvalSet, score_answered
 from tests._codec_fakes import DummyCodec
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cwd(monkeypatch, tmp_path):
+    """Default run directories are cwd-relative; keep them out of the checkout."""
+    monkeypatch.chdir(tmp_path)
 
 
 def _row(i: int) -> dict:
@@ -30,33 +37,36 @@ def _eval_set(name: str) -> EvalSet:
     return EvalSet(name=name, items=items, metrics=_exact)
 
 
-def _stub_remote(monkeypatch, tmp_path):
-    """Stub the codec, session and run tracking; return (session, factory, events)."""
+def _stub_remote(monkeypatch):
+    """Stub the codec, the session and checkpointing; return (session, factory, events).
+
+    Run tracking is real (``claim_run_dir`` and ``track_run`` write under the test's cwd), and the
+    stubbed helpers keep their signatures, so a call that no longer matches a helper fails here.
+    """
     events: list[tuple] = []
-    session = Mock()
+    session = Mock(session_id="session-1", model_resources_id="resource-1")
     session.trainer.forward_backward.return_value = Mock(loss=2.0)
     session.trainer.weights_sync.side_effect = lambda **kwargs: events.append(("sync",))
-    factory = Mock(return_value=nullcontext(session))
+    factory = create_autospec(train.training_session, return_value=nullcontext(session))
 
     def fake_student_outputs(session, codec, items, **kwargs):
         events.append(("eval", items[0]["id"].split(":")[0]))
         return ["a"] * len(items), [False] * len(items)
 
-    run = SimpleNamespace(dir=tmp_path)
     monkeypatch.setattr(train, "load_dotenv", lambda **kwargs: None)
     monkeypatch.setattr(train, "get_codec", lambda *args, **kwargs: DummyCodec())
     monkeypatch.setattr(train, "training_session", factory)
-    monkeypatch.setattr(train, "track_run", lambda *args, **kwargs: nullcontext(run))
-    monkeypatch.setattr(train, "log_step", Mock())
-    monkeypatch.setattr(train, "checkpoint_if_due", Mock())
-    monkeypatch.setattr(train, "latest_checkpoint_ref", Mock(return_value="ckpt-1"))
+    monkeypatch.setattr(train, "log_step", create_autospec(train.log_step))
+    monkeypatch.setattr(train, "checkpoint_if_due", create_autospec(train.checkpoint_if_due))
+    monkeypatch.setattr(train, "latest_checkpoint_ref", create_autospec(train.latest_checkpoint_ref))
+    train.latest_checkpoint_ref.return_value = "ckpt-1"
     monkeypatch.setattr(train, "student_outputs", fake_student_outputs)
     return session, factory, events
 
 
 @pytest.mark.parametrize(("num_epochs", "max_steps", "expected"), [(2.0, None, 10), (1.5, None, 7), (2.0, 3, 3)])
-def test_step_budget(monkeypatch, tmp_path, num_epochs, max_steps, expected) -> None:
-    session, _, _ = _stub_remote(monkeypatch, tmp_path)
+def test_step_budget(monkeypatch, num_epochs, max_steps, expected) -> None:
+    session, _, _ = _stub_remote(monkeypatch)
 
     train.train(DistillConfig(model="org/M", batch_size=2, num_epochs=num_epochs, max_steps=max_steps), ROWS)
 
@@ -64,19 +74,44 @@ def test_step_budget(monkeypatch, tmp_path, num_epochs, max_steps, expected) -> 
 
 
 def test_training_provisions_no_generator_and_never_samples(monkeypatch, tmp_path) -> None:
-    session, factory, events = _stub_remote(monkeypatch, tmp_path)
+    session, factory, events = _stub_remote(monkeypatch)
+    run_dir = tmp_path / "run"
 
-    result = train.train(DistillConfig(model="org/M", batch_size=2, num_epochs=1.0), ROWS)
+    result = train.train(DistillConfig(model="org/M", batch_size=2, num_epochs=1.0, run_dir=str(run_dir)), ROWS)
 
     assert factory.call_args.kwargs["num_generator_replicas"] == 0
     session.trainer.weights_sync.assert_not_called()
     assert events == []
     assert result.inference_checkpoint == "ckpt-1"
-    assert result.run_dir == tmp_path
+    assert result.run_dir == run_dir
+    train.latest_checkpoint_ref.assert_called_once_with(run_dir, kind="inference")
 
 
-def test_loss_is_logged_per_trained_token(monkeypatch, tmp_path) -> None:
-    _stub_remote(monkeypatch, tmp_path)
+def test_run_artifacts_record_the_session(monkeypatch) -> None:
+    _stub_remote(monkeypatch)
+
+    result = train.train(DistillConfig(model="org/M", batch_size=2, max_steps=1), ROWS)
+
+    assert result.run_dir.parent.name == "runs"
+    assert (result.run_dir / "config.yaml").exists()
+    manifest = json.loads((result.run_dir / "manifest.json").read_text())
+    assert manifest["kind"] == "distill"
+    assert manifest["session_id"] == "session-1"
+    assert manifest["model_resources_id"] == "resource-1"
+
+
+def test_used_run_dir_fails_before_a_session_is_provisioned(monkeypatch, tmp_path) -> None:
+    _, factory, _ = _stub_remote(monkeypatch)
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run" / "metrics.jsonl").write_text("")
+
+    with pytest.raises(FileExistsError):
+        train.train(DistillConfig(model="org/M", batch_size=2, run_dir=str(tmp_path / "run")), ROWS)
+    factory.assert_not_called()
+
+
+def test_loss_is_logged_per_trained_token(monkeypatch) -> None:
+    _stub_remote(monkeypatch)
 
     train.train(DistillConfig(model="org/M", batch_size=2, max_steps=1), ROWS)
 
@@ -86,8 +121,8 @@ def test_loss_is_logged_per_trained_token(monkeypatch, tmp_path) -> None:
     assert metrics["loss"] == pytest.approx(2.0 / metrics["trained_tokens"])
 
 
-def test_unrenderable_rows_fail_before_a_session_is_provisioned(monkeypatch, tmp_path, caplog) -> None:
-    _, factory, _ = _stub_remote(monkeypatch, tmp_path)
+def test_unrenderable_rows_fail_before_a_session_is_provisioned(monkeypatch, caplog) -> None:
+    _, factory, _ = _stub_remote(monkeypatch)
     prompt_only = [{"id": "x", "messages": [{"role": "user", "content": "q"}]}]
 
     with pytest.raises(ValueError, match="none of 1 rows rendered"):
@@ -97,8 +132,8 @@ def test_unrenderable_rows_fail_before_a_session_is_provisioned(monkeypatch, tmp
     assert "Skipping row x: roles=['user']" in caplog.text and "no assistant message" in caplog.text
 
 
-def test_too_few_rows_for_a_batch_fail_before_provisioning(monkeypatch, tmp_path) -> None:
-    _, factory, _ = _stub_remote(monkeypatch, tmp_path)
+def test_too_few_rows_for_a_batch_fail_before_provisioning(monkeypatch) -> None:
+    _, factory, _ = _stub_remote(monkeypatch)
 
     with pytest.raises(ValueError, match="cannot fill a batch"):
         train.train(DistillConfig(model="org/M", batch_size=32), ROWS)
@@ -106,15 +141,22 @@ def test_too_few_rows_for_a_batch_fail_before_provisioning(monkeypatch, tmp_path
 
 
 def test_evaluate_student_scores_the_base_model(monkeypatch, tmp_path) -> None:
-    session, factory, events = _stub_remote(monkeypatch, tmp_path)
+    session, factory, events = _stub_remote(monkeypatch)
+    run_dir = tmp_path / "eval"
 
-    scores = train.evaluate_student(DistillConfig(model="org/M"), [_eval_set("lao")])
+    scores = train.evaluate_student(DistillConfig(model="org/M", run_dir=str(run_dir)), [_eval_set("lao")])
 
     assert scores == {"lao": {"accuracy": 1.0, "truncated_rate": 0.0}}
     assert events == [("eval", "lao")]
     session.trainer.optim_step.assert_not_called()
     # Sampling needs a generator; an attached resource without one is rejected by training_session.
     assert factory.call_args.kwargs["num_generator_replicas"] == 1
+    assert json.loads((run_dir / "manifest.json").read_text())["kind"] == "distill-eval"
+    assert [row["id"] for row in json.loads((run_dir / "eval_lao_step0000.json").read_text())] == [
+        "lao:0",
+        "lao:1",
+        "lao:2",
+    ]
 
 
 def test_student_outputs_parse_responses_and_flag_truncation() -> None:

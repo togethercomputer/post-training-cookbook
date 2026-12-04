@@ -16,6 +16,8 @@ class DistillConfig:
     # the base model — leave `model` unset in that case).
     model: str | None = None
     model_resources_id: str | None = None
+    # Run-artifact directory; must be missing or empty. None writes to runs/<name>_<UTC timestamp>.
+    run_dir: str | None = None
 
     batch_size: int = 16
     # Epochs over the rendered samples; fractional values train part of an epoch.
