@@ -103,6 +103,7 @@ class FakeTrainer:
 class FakeSession:
     def __init__(self, name: str, answer: list[int], offset: float, **create_kwargs: Any) -> None:
         self.session_id = f"sess-{name}-{next(_ids)}"
+        self.model_resources_id = "mr-fake"
         self.generator = FakeGenerator(answer, offset)
         self.trainer = FakeTrainer()
         self.create_kwargs = create_kwargs

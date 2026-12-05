@@ -51,7 +51,14 @@ from post_training_cookbook.mopd.domains import Domain, load_splits
 from post_training_cookbook.mopd.evaluate import EvalItem, build_eval_items, evaluate_session
 from post_training_cookbook.mopd.teachers import open_teacher, score_with_generator, score_with_trainer
 from post_training_cookbook.multi_lora import create_session_when_free, model_resource, resolve_base_model
-from post_training_cookbook.run_artifacts import Run, checkpoint_if_due, latest_checkpoint_ref, log_step, track_run
+from post_training_cookbook.run_artifacts import (
+    Run,
+    checkpoint_if_due,
+    claim_run_dir,
+    latest_checkpoint_ref,
+    log_step,
+    track_run,
+)
 from post_training_cookbook.samples import make_prompt
 
 load_dotenv(override=True)
@@ -461,6 +468,7 @@ def train_student(
 
     score: ScoreFn = score_with_generator if config.teacher_scoring == "generator" else score_with_trainer
     total_steps = config.num_steps
+    run_dir = claim_run_dir(config, kind="mopd")
     student = create_session_when_free(
         resources,
         display_name=config.wandb_run_name or "mopd-student",
@@ -470,7 +478,7 @@ def train_student(
     )
     try:
         print(f"[mopd] student {student.session_id} ({config.wandb_run_name})", flush=True)
-        with track_run(config, kind="mopd", session_id=student.session_id, total_steps=total_steps) as run:
+        with track_run(config, run_dir=run_dir, kind="mopd", session=student, total_steps=total_steps) as run:
             (run.dir / "sessions.json").write_text(
                 json.dumps(
                     {
@@ -513,8 +521,8 @@ def train_student(
             return MOPDResult(
                 run_dir=run.dir,
                 student_session_id=student.session_id,
-                training_checkpoint_id=latest_checkpoint_ref(run, kind="training"),
-                inference_checkpoint_id=latest_checkpoint_ref(run, kind="inference"),
+                training_checkpoint_id=latest_checkpoint_ref(run.dir, kind="training"),
+                inference_checkpoint_id=latest_checkpoint_ref(run.dir, kind="inference"),
             )
     finally:
         _stop(student)

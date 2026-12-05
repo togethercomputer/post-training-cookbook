@@ -25,6 +25,7 @@ Run: uv run python recipes/mopd/math_ifeval_game24.py
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -43,7 +44,10 @@ load_dotenv(override=True)
 
 MODEL = "Qwen/Qwen3.8-27B"
 RUN_PREFIX = "mopd"
+RUN_STAMP = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+RUNS_ROOT = Path("runs") / f"{RUN_PREFIX}-{RUN_STAMP}"
 WANDB_PROJECT = os.environ.get("WANDB_PROJECT")
+WANDB_GROUP = f"{RUN_PREFIX}-{RUN_STAMP}"
 # Teachers are started from the experts' checkpoints, and a session doesn't inherit its LoRA
 # settings from a checkpoint, so experts and teachers must share these.
 LORA_RANK, LORA_ALPHA = 32, 64
@@ -75,7 +79,7 @@ expert = GRPOConfig(
     # A stuck operation raises after 20 min instead of waiting the 2 h default.
     timeout=1200.0,
     wandb_project=WANDB_PROJECT,
-    wandb_group=RUN_PREFIX,
+    wandb_group=WANDB_GROUP,
 )
 
 
@@ -103,8 +107,9 @@ def student_config(
         enable_thinking=False,
         eval_interval=10,
         timeout=1200.0,
+        run_dir=str(RUNS_ROOT / f"{RUN_PREFIX}-{label}"),
         wandb_project=WANDB_PROJECT,
-        wandb_group=RUN_PREFIX,
+        wandb_group=WANDB_GROUP,
         wandb_run_name=f"{RUN_PREFIX}-{label}",
     )
 
@@ -117,9 +122,9 @@ if __name__ == "__main__":
 
         # 1. One expert per domain, one session each, concurrently.
         configs = expert_configs(
-            DOMAINS, expert, model_resources_id=rid, run_prefix=RUN_PREFIX, checkpoint_interval=10
+            DOMAINS, expert, model_resources_id=rid, run_prefix=RUN_PREFIX, checkpoint_interval=10, runs_root=RUNS_ROOT
         )
-        experts = train_experts(configs)
+        experts = train_experts(configs, runs_root=RUNS_ROOT)
         failed = {name: run.error for name, run in experts.items() if run.error or not run.training_checkpoint_id}
         if failed:
             raise SystemExit(f"expert runs failed: {failed}")
@@ -149,6 +154,7 @@ if __name__ == "__main__":
             raise SystemExit(f"all student runs failed: {student_errors}")
 
         # 3. Every model on every domain's test split.
+        eval_dir = RUNS_ROOT / f"{RUN_PREFIX}-eval"
         models = {
             "base": None,
             **teachers,
@@ -160,13 +166,13 @@ if __name__ == "__main__":
             DOMAINS,
             get_codec(MODEL, enable_thinking=False),
             lora_config=LoraConfig(rank=LORA_RANK, alpha=LORA_ALPHA),
-            out_dir=Path("runs") / f"{RUN_PREFIX}-eval",
+            out_dir=eval_dir,
             max_prompt_length=MAX_PROMPT_LENGTH,
             max_model_length=MAX_MODEL_LENGTH,
             max_sample_tokens=MAX_SAMPLE_TOKENS,
         )
 
-    (Path("runs") / f"{RUN_PREFIX}-eval" / "summary.json").write_text(json.dumps(summaries, indent=2))
+    (eval_dir / "summary.json").write_text(json.dumps(summaries, indent=2))
     col = max(10, *(len(label) for label in summaries)) + 2
     print(f"\n{'model':<{col}}" + "".join(f"{d.name:>10}" for d in DOMAINS))
     for label, by_domain in summaries.items():

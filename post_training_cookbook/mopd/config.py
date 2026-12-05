@@ -82,6 +82,7 @@ class MOPDConfig:
 
     training_checkpoint_interval: int = 0
     export_samples: bool = True
+    run_dir: str | None = None
     timeout: float = 7200.0
 
     wandb_project: str | None = None
