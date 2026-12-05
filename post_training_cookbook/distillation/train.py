@@ -33,7 +33,14 @@ from post_training_cookbook.distillation.config import DistillConfig
 from post_training_cookbook.distillation.evaluate import EvalSet, student_outputs
 from post_training_cookbook.grpo.loop import get_lr_cosine
 from post_training_cookbook.multi_lora import resolve_base_model, training_session
-from post_training_cookbook.run_artifacts import Run, checkpoint_if_due, latest_checkpoint_ref, log_step, track_run
+from post_training_cookbook.run_artifacts import (
+    Run,
+    checkpoint_if_due,
+    claim_run_dir,
+    latest_checkpoint_ref,
+    log_step,
+    track_run,
+)
 from post_training_cookbook.samples import trained_slots
 from post_training_cookbook.sft.train import TRAIN_ON_LAST, build_conversation_samples
 
@@ -157,8 +164,8 @@ def train(config: DistillConfig, rows: Sequence[dict[str, Any]]) -> DistillResul
     """Fine-tune the student on teacher ``rows`` and save an inference checkpoint at the last step.
 
     Rendering happens before the resource is provisioned, so an unrenderable dataset fails before
-    anything bills. The resource has no generator replica, and it and the session are stopped on
-    exit, even if a step raises.
+    anything bills, and so does a ``run_dir`` that already holds a run. The resource has no generator
+    replica, and it and the session are stopped on exit, even if a step raises.
     """
     load_dotenv(override=True)
     codec = _codec(config)
@@ -182,9 +189,10 @@ def train(config: DistillConfig, rows: Sequence[dict[str, Any]]) -> DistillResul
         flush=True,
     )
 
+    run_dir = claim_run_dir(config, kind="distill")
     with (
         _session(config, num_generator_replicas=0) as session,
-        track_run(config, kind="distill", session_id=session.session_id, total_steps=total_steps) as run,
+        track_run(config, run_dir=run_dir, kind="distill", session=session, total_steps=total_steps) as run,
     ):
         overall_start = time.monotonic()
         for step, indices in zip(range(total_steps), _batches(len(samples), config.batch_size, config.seed)):
@@ -221,8 +229,7 @@ def train(config: DistillConfig, rows: Sequence[dict[str, Any]]) -> DistillResul
                 training_interval=config.training_checkpoint_interval,
                 inference_interval=config.inference_checkpoint_interval,
             )
-        inference_checkpoint = latest_checkpoint_ref(run, kind="inference")
-        run_dir = run.dir
+        inference_checkpoint = latest_checkpoint_ref(run_dir, kind="inference")
     return DistillResult(run_dir=run_dir, inference_checkpoint=inference_checkpoint)
 
 
@@ -237,8 +244,9 @@ def evaluate_student(config: DistillConfig, eval_sets: Sequence[EvalSet]) -> dic
     if not eval_sets:
         raise ValueError("evaluate_student needs at least one eval set")
     codec = _codec(config)
+    run_dir = claim_run_dir(config, kind="distill-eval")
     with (
         _session(config, num_generator_replicas=1) as session,
-        track_run(config, kind="distill-eval", session_id=session.session_id, total_steps=0) as run,
+        track_run(config, run_dir=run_dir, kind="distill-eval", session=session, total_steps=0) as run,
     ):
         return run_evals(session, codec, config, run, 0, eval_sets)
