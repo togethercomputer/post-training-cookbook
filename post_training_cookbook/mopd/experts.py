@@ -16,7 +16,7 @@ from pathlib import Path
 from post_training_cookbook.grpo.config import GRPOConfig
 from post_training_cookbook.grpo.train import train_single_turn
 from post_training_cookbook.mopd.domains import Domain, register
-from post_training_cookbook.run_artifacts import Run, latest_checkpoint_ref
+from post_training_cookbook.run_artifacts import latest_checkpoint_ref
 
 __all__ = ["ExpertRun", "expert_configs", "train_experts"]
 
@@ -65,16 +65,17 @@ def expert_configs(
             num_examples=domain.num_train,
             num_val_examples=min(base.num_val_examples, domain.num_test),
             wandb_run_name=f"{run_prefix}-expert-{domain.name}",
+            run_dir=str(Path(runs_root) / f"{run_prefix}-expert-{domain.name}"),
         )
         for domain in domains
     }
     for config in configs.values():
-        if (Path(runs_root) / str(config.wandb_run_name)).exists():
+        if Path(str(config.run_dir)).exists():
             raise FileExistsError(f"run directory for {config.wandb_run_name} already exists; pick a new run_prefix")
     return configs
 
 
-def train_experts(configs: dict[str, GRPOConfig], *, runs_root: Path | str = "runs") -> dict[str, ExpertRun]:
+def train_experts(configs: dict[str, GRPOConfig], *, runs_root: Path | str | None = None) -> dict[str, ExpertRun]:
     """Train every expert concurrently (one thread each) and collect their checkpoints.
 
     An expert that fails does not stop the others; its :class:`ExpertRun` carries the error, and its
@@ -88,12 +89,12 @@ def train_experts(configs: dict[str, GRPOConfig], *, runs_root: Path | str = "ru
         }
     results: dict[str, ExpertRun] = {}
     for name, config in configs.items():
-        run = Run(dir=Path(runs_root) / str(config.wandb_run_name))
+        run_dir = Path(config.run_dir) if config.run_dir else Path(runs_root or "runs") / str(config.wandb_run_name)
         results[name] = ExpertRun(
             name=name,
-            run_dir=run.dir,
-            training_checkpoint_id=latest_checkpoint_ref(run, kind="training"),
-            inference_checkpoint_id=latest_checkpoint_ref(run, kind="inference"),
+            run_dir=run_dir,
+            training_checkpoint_id=latest_checkpoint_ref(run_dir, kind="training"),
+            inference_checkpoint_id=latest_checkpoint_ref(run_dir, kind="inference"),
             error=errors[name],
         )
     return results

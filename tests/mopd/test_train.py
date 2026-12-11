@@ -158,7 +158,14 @@ def test_two_students_share_one_set_of_teachers(harness):
     assert all(t.stopped for t in teachers.values())
     names = [s.create_kwargs["display_name"] for s in harness.sessions]
     assert sorted(names) == ["student-high-lr", "student-low-lr", "teacher-alpha", "teacher-beta"]
-    assert {r.run_dir.name for r in results} == {"student-low-lr", "student-high-lr"}
+    assert all(r.run_dir.name.startswith(prefix) for r, prefix in zip(results, ("student-low-lr", "student-high-lr")))
     # Each teacher scored both students' completions: 2 students x 2 steps.
     for teacher in teachers.values():
         assert len([c for c in teacher.generator.sample_calls if c["prompt_logprobs"]]) == 4
+
+
+def test_student_writes_artifacts_under_custom_run_dir(harness):
+    cfg = _config(num_steps=1, eval_interval=0, run_dir="runs/mopd-20261203T165200Z/mopd-test")
+    result = train.train(cfg, _domains())
+    assert result.run_dir.as_posix() == "runs/mopd-20261203T165200Z/mopd-test"
+    assert (result.run_dir / "metrics.jsonl").exists()

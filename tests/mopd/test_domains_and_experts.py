@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from post_training_cookbook.datasets.registry import DATASETS
@@ -85,8 +87,8 @@ def test_train_experts_collects_checkpoints_and_isolates_failures(tmp_path, monk
     configs = experts.expert_configs([a, b], _base(), model_resources_id="mr", run_prefix="p", runs_root=tmp_path)
 
     def fake_train(config):
-        run_dir = tmp_path / config.wandb_run_name
-        run_dir.mkdir()
+        run_dir = Path(config.run_dir)
+        run_dir.mkdir(parents=True)
         if config.dataset == "mopd/beta":
             raise RuntimeError("boom")
         (run_dir / "checkpoints.jsonl").write_text(
@@ -94,7 +96,7 @@ def test_train_experts_collects_checkpoints_and_isolates_failures(tmp_path, monk
         )
 
     monkeypatch.setattr(experts, "train_single_turn", fake_train)
-    results = experts.train_experts(configs, runs_root=tmp_path)
+    results = experts.train_experts(configs)
     assert results["alpha"].training_checkpoint_id == "ckpt-t"
     assert results["alpha"].inference_checkpoint_id == "ckpt-i"
     assert results["alpha"].error is None
