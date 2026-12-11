@@ -23,7 +23,7 @@ student while it trained ($72/h); this recipe trains without one, at about half 
 
 Requires TOGETHER_API_KEY. Wikipedia sentences are streamed from Hugging Face on the first run.
 
-Run: uv run python recipes/distillation/lao_from_kimi_k31_pro.py
+Run with ``uv run --group translation python recipes/distillation/lao_from_kimi_k31_pro.py``.
 """
 
 from pathlib import Path

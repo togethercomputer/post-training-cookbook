@@ -30,4 +30,4 @@ jobs:
             pyproject.toml
 
       - name: Run tests
-        run: uv run --frozen --group dev pytest tests -v
+        run: uv run --frozen --group dev --group translation pytest tests -v
