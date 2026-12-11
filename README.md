@@ -69,9 +69,9 @@ uv run python recipes/sft/no_robots.py
 uv run python recipes/dpo/helpsteer3.py
 
 # Off-policy distillation: Kimi-K3.1-Pro (serverless) teaches Qwen3.8-27B to translate into Lao
-uv run python recipes/distillation/screen_languages.py
-uv run python recipes/distillation/lao_from_kimi_k31_pro.py
-uv run python recipes/distillation/multilingual_from_kimi_k31_pro.py
+uv run --group translation python recipes/distillation/screen_languages.py
+uv run --group translation python recipes/distillation/lao_from_kimi_k31_pro.py
+uv run --group translation python recipes/distillation/multilingual_from_kimi_k31_pro.py
 
 # Multi-teacher on-policy distillation: three GRPO experts distilled into one student, on one resource
 uv run python recipes/mopd/math_ifeval_game24.py
@@ -101,6 +101,8 @@ Multi-turn (tool use, interactive environments):
 ## Distillation
 
 `post_training_cookbook/distillation/` trains a student on a stronger teacher's outputs (off-policy, sequence-level distillation). The teacher only needs a chat-completions endpoint, so it can be any serverless model, including one with a different tokenizer from the student.
+
+The translation recipes use `--group translation` to install SacreBLEU for chrF++ scoring.
 
 1. **Find a gap.** Score teacher and student on the same held-out items: `teacher_outputs` + `score_answered` for the teacher, `evaluate_student` for the student (an untrained LoRA session is the base model). `screen_languages.py` does this for 11 low-resource languages.
 2. **Generate teacher data.** `teacher.generate` calls the teacher concurrently, appends every result to a JSONL cache (an interrupted run resumes, a rerun is free), retries failures on the next run, and stops at `TeacherConfig.budget_usd`. List several API keys in `api_key_envs` to add their rate limits together.
@@ -156,5 +158,5 @@ See [`skills/README.md`](skills/README.md) for details.
 ## Tests
 
 ```bash
-uv run pytest tests/
+uv run --group translation pytest tests/
 ```

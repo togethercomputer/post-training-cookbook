@@ -19,7 +19,7 @@ the first thing to try.
 
 Requires TOGETHER_API_KEY. Wikipedia sentences are streamed from Hugging Face on the first run.
 
-Run: uv run python recipes/distillation/multilingual_from_kimi_k31_pro.py
+Run with ``uv run --group translation python recipes/distillation/multilingual_from_kimi_k31_pro.py``.
 """
 
 from pathlib import Path
