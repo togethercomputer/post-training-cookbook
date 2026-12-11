@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from together.post_training import LoraConfig, ModelResourcesClient, SamplingParams, SessionClient
 
 from post_training_cookbook.custom_loss import compute_logprobs
+from post_training_cookbook.multi_lora import create_session_when_free
 from post_training_cookbook.samples import build_cross_entropy_sample, make_prompt
 
 __all__ = ["open_teacher", "score_with_generator", "score_with_trainer"]
@@ -38,7 +39,8 @@ def open_teacher(
     state, which a teacher never uses. The generator loads the checkpoint's weights when the
     session starts, so the teacher scores with the expert's weights before any other call.
     """
-    return resources.create_session(
+    return create_session_when_free(
+        resources,
         display_name=f"teacher-{name}",
         resume_from_checkpoint_id=training_checkpoint_id,
         load_optimizer=False,

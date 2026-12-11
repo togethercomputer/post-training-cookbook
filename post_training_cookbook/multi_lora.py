@@ -22,15 +22,23 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from contextlib import contextmanager
+from typing import Any
 
 import httpx
-from together import Together
-from together.post_training import ComputeConfig, ModelResourcesClient, SessionMetadata
+from together import RateLimitError, Together
+from together.post_training import ComputeConfig, ModelResourcesClient, SessionClient, SessionMetadata
 
 from post_training_cookbook.config import lora_config_from, session_metadata_from
 
-__all__ = ["model_resource", "resolve_base_model", "training_session", "training_session_from"]
+__all__ = [
+    "create_session_when_free",
+    "model_resource",
+    "resolve_base_model",
+    "training_session",
+    "training_session_from",
+]
 
 _READY = "MODEL_RESOURCES_STATUS_READY"
 _CLIENT_TIMEOUT = httpx.Timeout(timeout=300.0, connect=300.0)
@@ -230,6 +238,24 @@ def model_resource(
             logger.warning(
                 "releasing resource %s failed (%s: %s)", resource.model_resources_id, type(exc).__name__, exc
             )
+
+
+def create_session_when_free(
+    resources: ModelResourcesClient, *, wait_s: float = 1200.0, **kwargs: Any
+) -> SessionClient:
+    """``resources.create_session``, retried while the resource is at its session cap.
+
+    A stopped session keeps its slot for a few minutes while it is STOPPING, so a session created
+    right after another one stopped can be refused with HTTP 429 "at capacity".
+    """
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            return resources.create_session(**kwargs)
+        except RateLimitError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(30)
 
 
 def _log_statuses(session, resource) -> None:

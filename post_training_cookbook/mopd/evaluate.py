@@ -8,7 +8,6 @@ scored on the same rows with the same prompts and the same metric.
 from __future__ import annotations
 
 import json
-import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -16,12 +15,12 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from together import RateLimitError
 from together.post_training import LoraConfig, ModelResourcesClient, SamplingParams, SessionClient
 
 from post_training_cookbook.codecs.base import MessageCodec
 from post_training_cookbook.datasets.registry import build_prompt_example
 from post_training_cookbook.mopd.domains import Domain, load_splits
+from post_training_cookbook.multi_lora import create_session_when_free
 from post_training_cookbook.samples import make_prompt
 
 __all__ = [
@@ -152,24 +151,6 @@ def write_eval(result: DomainEval, path: Path) -> None:
     path.with_suffix(".summary.json").write_text(json.dumps(result.summary(), indent=2))
 
 
-def _create_session_when_free(
-    resources: ModelResourcesClient, *, wait_s: float = 1200.0, **kwargs: Any
-) -> SessionClient:
-    """``resources.create_session``, retried while the resource is at its session cap.
-
-    A stopped session keeps its slot for a few minutes while it is STOPPING, so a session created
-    right after another one stopped can be refused with HTTP 429 "at capacity".
-    """
-    deadline = time.monotonic() + wait_s
-    while True:
-        try:
-            return resources.create_session(**kwargs)
-        except RateLimitError:
-            if time.monotonic() > deadline:
-                raise
-            time.sleep(30)
-
-
 def evaluate_checkpoints(
     resources: ModelResourcesClient,
     models: dict[str, str | None],
@@ -194,7 +175,7 @@ def evaluate_checkpoints(
     """
 
     def run_one(label: str, checkpoint_id: str | None) -> dict[str, dict[str, Any]]:
-        session = _create_session_when_free(
+        session = create_session_when_free(
             resources,
             display_name=f"eval-{label}",
             resume_from_checkpoint_id=checkpoint_id,
