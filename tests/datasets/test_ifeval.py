@@ -57,10 +57,10 @@ def test_checkers(func_name, kwargs, good, bad):
 
 
 def test_every_trained_constraint_has_a_checker_and_repeat_prompt_is_excluded():
-    assert "validate_repeat_prompt" in IF_FUNCTIONS_MAP
+    assert "validate_repeat_prompt" not in IF_FUNCTIONS_MAP
     assert "validate_repeat_prompt" not in IFEVAL_FUNC_NAMES
     assert len(IFEVAL_FUNC_NAMES) == 23
-    assert IFEVAL_FUNC_NAMES <= set(IF_FUNCTIONS_MAP)
+    assert IFEVAL_FUNC_NAMES == frozenset(IF_FUNCTIONS_MAP)
 
 
 def test_normalize_drops_reasoning_answer_tags_and_whitespace():

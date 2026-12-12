@@ -22,15 +22,23 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from contextlib import contextmanager
+from typing import Any
 
 import httpx
-from together import Together
-from together.post_training import ComputeConfig, ModelResourcesClient, SessionMetadata
+from together import RateLimitError, Together
+from together.post_training import ComputeConfig, ModelResourcesClient, SessionClient, SessionMetadata
 
 from post_training_cookbook.config import lora_config_from, session_metadata_from
 
-__all__ = ["model_resource", "resolve_base_model", "training_session", "training_session_from"]
+__all__ = [
+    "create_session_when_free",
+    "model_resource",
+    "resolve_base_model",
+    "training_session",
+    "training_session_from",
+]
 
 _READY = "MODEL_RESOURCES_STATUS_READY"
 _CLIENT_TIMEOUT = httpx.Timeout(timeout=300.0, connect=300.0)
@@ -132,32 +140,17 @@ def training_session(
     is chained as the cleanup failure's ``__context__`` so both reach the
     traceback. ``api_key``/``base_url`` are read from the environment.
     """
-    _require_single_model_source(model, model_resources_id)
     if not lora_enabled and lora_config is not None:
         raise ValueError("lora_config must be omitted when lora_enabled=False")
-    if model_resources_id is not None and (ready_timeout is not None or inactive_timeout is not None):
-        raise ValueError("ready_timeout and inactive_timeout only apply when provisioning, not when attaching")
-    api_key = os.environ.get("TOGETHER_API_KEY")
-    base_url = os.environ.get("TOGETHER_BASE_URL")
-    attached = model_resources_id is not None
-
-    if attached:
-        resource = ModelResourcesClient.attach(
-            model_resources_id=model_resources_id,
-            api_key=api_key,
-            base_url=base_url,
-        )
-    else:
-        resource = ModelResourcesClient.create(
-            base_model=model,
-            lora_enabled=lora_enabled,
-            optimizer_config=optimizer_config,
-            compute_config=ComputeConfig(num_generator_replicas=num_generator_replicas),
-            ready_timeout=ready_timeout,
-            inactive_timeout=inactive_timeout,
-            api_key=api_key,
-            base_url=base_url,
-        )
+    resource, attached = _open_resource(
+        model=model,
+        model_resources_id=model_resources_id,
+        lora_enabled=lora_enabled,
+        optimizer_config=optimizer_config,
+        num_generator_replicas=num_generator_replicas,
+        ready_timeout=ready_timeout,
+        inactive_timeout=inactive_timeout,
+    )
 
     with resource:
         if attached:
@@ -200,23 +193,13 @@ def model_resource(
     generator when ``num_generator_replicas > 0``) and left running on exit; stopping the sessions
     it created stays the caller's job.
     """
-    _require_single_model_source(model, model_resources_id)
-    api_key = os.environ.get("TOGETHER_API_KEY")
-    base_url = os.environ.get("TOGETHER_BASE_URL")
-    attached = model_resources_id is not None
-    if attached:
-        resource = ModelResourcesClient.attach(
-            model_resources_id=model_resources_id, api_key=api_key, base_url=base_url
-        )
-    else:
-        resource = ModelResourcesClient.create(
-            base_model=model,
-            lora_enabled=lora_enabled,
-            optimizer_config=optimizer_config,
-            compute_config=ComputeConfig(num_generator_replicas=num_generator_replicas),
-            api_key=api_key,
-            base_url=base_url,
-        )
+    resource, attached = _open_resource(
+        model=model,
+        model_resources_id=model_resources_id,
+        lora_enabled=lora_enabled,
+        optimizer_config=optimizer_config,
+        num_generator_replicas=num_generator_replicas,
+    )
     try:
         if attached:
             _check_attachable(
@@ -230,6 +213,67 @@ def model_resource(
             logger.warning(
                 "releasing resource %s failed (%s: %s)", resource.model_resources_id, type(exc).__name__, exc
             )
+
+
+def create_session_when_free(
+    resources: ModelResourcesClient, *, wait_s: float = 1200.0, **kwargs: Any
+) -> SessionClient:
+    """``resources.create_session``, retried while the resource is at its session cap.
+
+    A stopped session keeps its slot for a few minutes while it is STOPPING, so a session created
+    right after another one stopped can be refused with HTTP 429 "at capacity".
+    """
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            return resources.create_session(**kwargs)
+        except RateLimitError:
+            if time.monotonic() > deadline:
+                raise
+            logger.warning(
+                "resource %s at session capacity for %s; retrying in 30s",
+                resources.model_resources_id,
+                kwargs.get("display_name") or "session",
+            )
+            time.sleep(30)
+
+
+def _open_resource(
+    *,
+    model: str | None,
+    model_resources_id: str | None,
+    lora_enabled: bool,
+    optimizer_config=None,
+    num_generator_replicas: int = 1,
+    ready_timeout: float | None = None,
+    inactive_timeout: int | None = None,
+) -> tuple[ModelResourcesClient, bool]:
+    _require_single_model_source(model, model_resources_id)
+    if model_resources_id is not None and (ready_timeout is not None or inactive_timeout is not None):
+        raise ValueError("ready_timeout and inactive_timeout only apply when provisioning, not when attaching")
+    api_key = os.environ.get("TOGETHER_API_KEY")
+    base_url = os.environ.get("TOGETHER_BASE_URL")
+    if model_resources_id is not None:
+        return (
+            ModelResourcesClient.attach(
+                model_resources_id=model_resources_id,
+                api_key=api_key,
+                base_url=base_url,
+            ),
+            True,
+        )
+    create_kwargs: dict[str, Any] = {
+        "base_model": model,
+        "lora_enabled": lora_enabled,
+        "optimizer_config": optimizer_config,
+        "compute_config": ComputeConfig(num_generator_replicas=num_generator_replicas),
+        "api_key": api_key,
+        "base_url": base_url,
+    }
+    if ready_timeout is not None or inactive_timeout is not None:
+        create_kwargs["ready_timeout"] = ready_timeout
+        create_kwargs["inactive_timeout"] = inactive_timeout
+    return ModelResourcesClient.create(**create_kwargs), False
 
 
 def _log_statuses(session, resource) -> None:

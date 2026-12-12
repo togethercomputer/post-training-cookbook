@@ -3,17 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
-from typing import Literal, get_args
 
 import yaml
 
 from post_training_cookbook.config import validate_resume
 
-__all__ = ["MOPDConfig", "TeacherScoring"]
-
-# "generator" scores with prompt_logprobs on the teacher's generator (same engine as the student's
-# sampling logprobs); "trainer" uses the teacher's forward-only trainer pass.
-TeacherScoring = Literal["generator", "trainer"]
+__all__ = ["MOPDConfig"]
 
 
 @dataclass
@@ -65,7 +60,6 @@ class MOPDConfig:
     # [-advantage_clip, +advantage_clip] (None disables; 5 follows Ma et al., arXiv:2606.30406).
     kl_coef: float = 1.0
     advantage_clip: float | None = 5.0
-    teacher_scoring: TeacherScoring = "generator"
 
     # Sampling. Temperature 1.0 keeps the student's samples, and so the reverse-KL estimate, on its
     # actual distribution.
@@ -103,9 +97,6 @@ class MOPDConfig:
             raise ValueError("eval_interval and training_checkpoint_interval must be >= 0 (0 disables)")
         if self.advantage_clip is not None and self.advantage_clip <= 0:
             raise ValueError(f"advantage_clip must be > 0 or None, got {self.advantage_clip}")
-        if self.teacher_scoring not in get_args(TeacherScoring):
-            choices = get_args(TeacherScoring)
-            raise ValueError(f"teacher_scoring must be one of {choices}, got {self.teacher_scoring!r}")
         if self.max_prompt_length + self.max_sample_tokens > self.max_model_length:
             raise ValueError(
                 f"max_prompt_length ({self.max_prompt_length}) + max_sample_tokens ({self.max_sample_tokens}) "

@@ -1,6 +1,8 @@
+import json
+
 import pytest
 
-from post_training_cookbook.mopd.teachers import open_teacher, score_with_generator, score_with_trainer
+from post_training_cookbook.mopd.teachers import score_with_generator, teacher_sessions
 
 from ._fakes import CharCodec, FakeResource, FakeSession, logprob_of, toy_domain
 
@@ -18,13 +20,6 @@ def test_generator_scores_are_the_prompt_logprobs_of_the_completion_positions():
     assert call["prompt_logprobs"] is True
     assert call["params"]["max_tokens"] == 1
     assert call["prompts"][0]["chunks"][0]["encoded_text"]["tokens"] == [1, 50, 51, 70, 71]
-
-
-def test_trainer_scores_match_generator_scores_on_the_same_tokens():
-    teacher = FakeSession("t", answer=[], offset=0.2)
-    prompts = [[1, 50, 51], [1, 60]]
-    completions = [[70, 71], [80, 81, 82]]
-    assert score_with_trainer(teacher, prompts, completions) == score_with_generator(teacher, prompts, completions)
 
 
 def test_generator_scoring_rejects_a_short_logprob_row():
@@ -49,24 +44,26 @@ def test_scoring_rejects_empty_or_unpaired_inputs():
         score_with_generator(teacher, [[1]], [[]])
 
 
-def test_open_teacher_resumes_the_training_checkpoint_without_its_optimizer():
+def test_teacher_sessions_resumes_checkpoints_without_optimizer_and_stops_on_exit():
     resource = FakeResource(answer=[])
-    teacher = open_teacher(resource, name="math", training_checkpoint_id="ckpt-1", lora_config={"rank": 32})
-    assert teacher.create_kwargs == {
-        "display_name": "teacher-math",
-        "resume_from_checkpoint_id": "ckpt-1",
-        "load_optimizer": False,
-        "lora_config": {"rank": 32},
-    }
+    with teacher_sessions(resource, {"math": "ckpt-1"}, lora_config={"rank": 32}) as teachers:
+        assert teachers["math"].create_kwargs == {
+            "display_name": "teacher-math",
+            "resume_from_checkpoint_id": "ckpt-1",
+            "load_optimizer": False,
+            "lora_config": {"rank": 32},
+        }
+        assert not teachers["math"].stopped
+    assert teachers["math"].stopped
 
 
-def test_eval_session_creation_waits_out_a_full_resource(monkeypatch):
+def test_create_session_when_free_waits_out_a_full_resource(monkeypatch):
     import httpx
     from together import RateLimitError
 
-    from post_training_cookbook.mopd import evaluate
+    from post_training_cookbook import multi_lora
 
-    monkeypatch.setattr(evaluate.time, "sleep", lambda s: None)
+    monkeypatch.setattr(multi_lora.time, "sleep", lambda s: None)
     resource = FakeResource(answer=[])
     calls = {"n": 0}
     original = resource.create_session
@@ -79,7 +76,7 @@ def test_eval_session_creation_waits_out_a_full_resource(monkeypatch):
         return original(**kwargs)
 
     resource.create_session = flaky
-    session = evaluate._create_session_when_free(resource, display_name="eval-x")
+    session = multi_lora.create_session_when_free(resource, display_name="eval-x")
     assert calls["n"] == 3 and session.create_kwargs["display_name"] == "eval-x"
 
 
@@ -106,6 +103,7 @@ def test_evaluate_test_splits_scores_every_model_on_every_test_split(tmp_path):
         assert set(summaries[label]) == {"alpha", "beta"}
         assert summaries[label]["alpha"]["n"] == 3
         assert (tmp_path / label / "alpha.jsonl").exists()
+    assert json.loads((tmp_path / "summary.json").read_text()) == summaries
     # Prompts too long to render are counted, not silently dropped.
     assert summaries["base"]["beta"]["n"] == 0
     assert summaries["base"]["beta"]["skipped_prompts"] == 4

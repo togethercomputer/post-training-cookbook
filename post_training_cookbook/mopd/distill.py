@@ -19,6 +19,7 @@ Everything here is pure, so it is unit-tested without a session.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from together.post_training import Sample
@@ -42,6 +43,9 @@ class Completion:
     completion_tokens: list[int]
     student_logprobs: list[float]
     teacher_logprobs: list[float]
+    question: str = ""
+    target: Any = None
+    truncated: bool = False
 
     def __post_init__(self) -> None:
         """Check that every token has a student and a teacher log-probability."""
