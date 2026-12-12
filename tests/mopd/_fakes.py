@@ -90,15 +90,6 @@ class FakeTrainer:
     def weights_sync(self, timeout=None):
         self.syncs += 1
 
-    def forward(self, *, samples, loss, timeout=None):
-        outputs = []
-        for sample in samples:
-            targets = sample["loss_fn_inputs"]["target_tokens"]["data"]
-            weights = sample["loss_fn_inputs"]["weights"]["data"]
-            values = [logprob_of(t, offset=0.2) if w else 0.0 for t, w in zip(targets, weights)]
-            outputs.append(SimpleNamespace(tensors={"logprobs": SimpleNamespace(data=values)}))
-        return SimpleNamespace(loss_fn_outputs=outputs)
-
 
 class FakeSession:
     def __init__(self, name: str, answer: list[int], offset: float, **create_kwargs: Any) -> None:
@@ -151,25 +142,29 @@ class FakeResource:
         return session
 
 
+_TOY_DATASETS: dict[str, list[dict]] = {}
+
+
+def load_toy_dataset(hf_name: str, hf_config: str | None = None):
+    from datasets import Dataset
+
+    return {"train": Dataset.from_list(_TOY_DATASETS[hf_name])}
+
+
 def toy_domain(name: str, rows: list[dict], num_train: int, num_test: int) -> Domain:
     """A domain whose reward is 1.0 when the response contains the row's answer."""
+    hf_name = f"toy/{name}-{next(_ids)}"
+    _TOY_DATASETS[hf_name] = rows
     return Domain(
         name=name,
         dataset=DatasetConfig(
-            hf_name=f"toy/{name}",
+            hf_name=hf_name,
             hf_config=None,
             hf_split="train",
             format_question=lambda row: row["q"],
             extract_target=lambda row: row["a"],
             compute_reward=lambda prediction, target: float(target in prediction),
-            loader=lambda: _dataset(rows),
         ),
         num_train=num_train,
         num_test=num_test,
     )
-
-
-def _dataset(rows):
-    from datasets import Dataset
-
-    return Dataset.from_list(rows)

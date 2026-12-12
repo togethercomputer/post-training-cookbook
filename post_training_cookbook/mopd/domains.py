@@ -23,9 +23,16 @@ from dataclasses import dataclass, replace
 
 from datasets import Dataset
 
-from post_training_cookbook.datasets.registry import DATASETS, DatasetConfig, load_grpo_dataset
+from post_training_cookbook.codecs.base import MessageCodec
+from post_training_cookbook.datasets.registry import (
+    DATASETS,
+    DatasetConfig,
+    PromptExample,
+    build_prompt_example,
+    load_grpo_dataset,
+)
 
-__all__ = ["Domain", "default_domains", "load_splits", "register"]
+__all__ = ["Domain", "default_domains", "load_splits", "register", "render_prompts"]
 
 
 @dataclass(frozen=True)
@@ -80,6 +87,33 @@ def load_splits(domain: Domain) -> tuple[Dataset, Dataset]:
         got = f"{len(train)} train + {0 if test is None else len(test)} test"
         raise ValueError(f"{domain.name}: dataset too small for {domain.num_train} + {domain.num_test} rows ({got})")
     return train, test
+
+
+def render_prompts(
+    domain: Domain,
+    rows: Sequence[dict],
+    codec: MessageCodec,
+    *,
+    max_prompt_length: int,
+    max_model_length: int,
+) -> tuple[list[PromptExample], int]:
+    """Render ``rows`` into prompts; returns the rendered prompts and how many rows were skipped as too long."""
+    examples: list[PromptExample] = []
+    skipped = 0
+    for row in rows:
+        try:
+            examples.append(
+                build_prompt_example(
+                    row,
+                    domain.dataset,
+                    codec,
+                    max_prompt_length=max_prompt_length,
+                    max_model_length=max_model_length,
+                )
+            )
+        except ValueError:
+            skipped += 1
+    return examples, skipped
 
 
 def default_domains() -> list[Domain]:

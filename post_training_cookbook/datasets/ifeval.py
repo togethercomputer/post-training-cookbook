@@ -149,11 +149,6 @@ def validate_json_format(text: str) -> bool:
     return True
 
 
-def validate_repeat_prompt(text: str, original_prompt: str) -> bool:
-    """First, repeat the request without change, then give your answer."""
-    return bool(text.startswith(original_prompt))
-
-
 def validate_two_responses(text: str) -> bool:
     """Give two different responses separated by 6 asterisk symbols: ******."""
     if text.count("******") == 1:
@@ -216,7 +211,6 @@ IF_FUNCTIONS_MAP: dict[str, Callable[..., bool]] = {
     "validate_highlighted_sections": validate_highlighted_sections,
     "validate_sections": validate_sections,
     "validate_json_format": validate_json_format,
-    "validate_repeat_prompt": validate_repeat_prompt,
     "validate_two_responses": validate_two_responses,
     "validate_uppercase": validate_uppercase,
     "validate_lowercase": validate_lowercase,
@@ -228,7 +222,7 @@ IF_FUNCTIONS_MAP: dict[str, Callable[..., bool]] = {
 
 # --- Cookbook glue --------------------------------------------------------------------------------
 
-IFEVAL_FUNC_NAMES: frozenset[str] = frozenset(IF_FUNCTIONS_MAP) - {"validate_repeat_prompt"}
+IFEVAL_FUNC_NAMES: frozenset[str] = frozenset(IF_FUNCTIONS_MAP)
 """Constraints the cookbook trains and evaluates on (every RLVR-IFEval type but the repeat-prompt one)."""
 
 

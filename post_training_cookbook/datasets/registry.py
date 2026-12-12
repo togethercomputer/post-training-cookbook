@@ -30,9 +30,6 @@ class DatasetConfig:
     compute_metric: Callable[[str, Any], float] | None = None
     filter_fn: Callable[[dict], bool] | None = None
     few_shot_messages: list[dict[str, str]] = field(default_factory=list)
-    # Builds the dataset in place of ``load_dataset(hf_name, hf_config)[hf_split]``, for data that
-    # isn't one Hugging Face split (a mixture of several datasets, say). ``hf_*`` are then labels only.
-    loader: Callable[[], Dataset] | None = None
 
 
 class PromptExample(NamedTuple):
@@ -161,9 +158,7 @@ def load_grpo_dataset(
     num_val: int = 0,
     seed: int = 0,
 ) -> tuple[Dataset, Dataset | None]:
-    if cfg.loader is not None:
-        ds = cfg.loader()
-    elif cfg.hf_config:
+    if cfg.hf_config:
         ds = load_dataset(cfg.hf_name, cfg.hf_config)[cfg.hf_split]
     else:
         ds = load_dataset(cfg.hf_name)[cfg.hf_split]
