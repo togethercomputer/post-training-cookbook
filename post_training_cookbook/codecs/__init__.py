@@ -72,8 +72,9 @@ def get_codec(
     preserve_thinking: bool | None = None,
     thinking_effort: str | None = None,
 ) -> MessageCodec:
-    """Resolve the right codec for a HF model name like 'Qwen/Qwen3.5-9B'.
+    """Resolve the right codec for a HF or Together catalog model name like 'Qwen/Qwen3.5-9B'.
 
+    Together catalog aliases (e.g. ``-single-session``, ``-8xb200``) resolve to the underlying HF tokenizer repo.
     ``thinking_effort`` is family-specific (``low``/``high``/``max`` for Kimi-K3 and GLM-5,
     ``low``/``medium``/``high``/``xhigh`` for Muse Spark, ``medium``/``high`` for Nemotron 3.5 Super VL);
     DeepSeek-V4.1 accepts ``low``/``high``/``max`` or a string integer 1-100;

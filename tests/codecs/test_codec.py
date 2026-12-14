@@ -24,7 +24,12 @@ from post_training_cookbook.codecs import (
     parse_completion,
     resolve_codec_class,
 )
-from post_training_cookbook.codecs.base import MessageCodec, messages_for_template
+from post_training_cookbook.codecs.base import (
+    MessageCodec,
+    load_tokenizer,
+    messages_for_template,
+    resolve_hf_model_name,
+)
 from post_training_cookbook.envs.base import Action
 from post_training_cookbook.grpo.multi_turn import flatten_episode
 from post_training_cookbook.sft.train import TRAIN_ON_ALL, render_conversation
@@ -665,9 +670,11 @@ class TestCodecRouting:
         [
             ("deepseek-ai/DeepSeek-V4.1-Flash-1017", DeepSeekV41Codec),
             ("deepseek-ai/DeepSeek-V4.1-Flash", DeepSeekV41Codec),
+            ("deepseek-ai/DeepSeek-V4.1-Flash-8xb200", DeepSeekV41Codec),
             ("Qwen/Qwen3.5-35B-A3B", Qwen35Codec),
             ("Qwen/Qwen3.6-35B-A3B", Qwen35Codec),
             ("Qwen/Qwen3.8-27B", Qwen35Codec),
+            ("Qwen/Qwen3.8-27B-single-session", Qwen35Codec),
             (_GLM5, Glm5Codec),
             ("moonshotai/Kimi-K3", KimiK3Codec),
             ("moonshotai/Kimi-K3-262k", KimiK3Codec),
@@ -736,3 +743,33 @@ class TestCodecRouting:
         if channel == "truncated":
             assert actual[1] is parses_as_sampled
             assert "tool_calls" not in actual[0]
+
+
+class TestCatalogAliasResolution:
+    @pytest.mark.parametrize(
+        "model_name, expected",
+        [
+            ("Qwen/Qwen3.8-27B-single-session", "Qwen/Qwen3.8-27B"),
+            ("deepseek-ai/DeepSeek-V4.1-Flash-8xb200", "deepseek-ai/DeepSeek-V4.1-Flash"),
+            ("Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B"),
+        ],
+    )
+    def test_resolve_hf_model_name(self, model_name: str, expected: str):
+        assert resolve_hf_model_name(model_name) == expected
+
+    def test_load_tokenizer_resolves_catalog_alias(self, monkeypatch):
+        seen: list[str] = []
+        sentinel = object()
+        monkeypatch.setattr(
+            "post_training_cookbook.codecs.base.AutoTokenizer.from_pretrained",
+            lambda repo, **kwargs: (seen.append(repo), sentinel)[1],
+        )
+
+        assert load_tokenizer("Qwen/Qwen3.8-27B-single-session", tokenizer=None, hf_token=None) is sentinel
+        assert seen == ["Qwen/Qwen3.8-27B"]
+
+    def test_get_codec_loads_single_session_alias(self):
+        base = get_codec(REFERENCE_MODELS["qwen3.5"])
+        alias = get_codec(f"{REFERENCE_MODELS['qwen3.5']}-single-session")
+        assert type(alias) is type(base)
+        assert alias.encode_messages(TWO_TURN_CONVERSATION) == base.encode_messages(TWO_TURN_CONVERSATION)

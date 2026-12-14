@@ -46,9 +46,20 @@ from transformers.models.auto.tokenization_auto import AutoTokenizer
 
 from post_training_cookbook.types import Message, Role, ToolCall, ToolSpec
 
+_CATALOG_SUFFIXES = ("-single-session", "-8xb200")
+
 
 class PreserveThinkingForkedWarning(UserWarning):
     """Emitted at construction when a codec serves preserve_thinking=True via a forked Jinja template."""
+
+
+def resolve_hf_model_name(model_name: str) -> str:
+    """Strip Together RL catalog deployment suffixes to get the Hugging Face repo ID."""
+    prefix, sep, repo = model_name.rpartition("/")
+    for suffix in _CATALOG_SUFFIXES:
+        if repo.endswith(suffix) and len(repo) > len(suffix):
+            return f"{prefix}{sep}{repo[: -len(suffix)]}"
+    return model_name
 
 
 def load_tokenizer(
@@ -61,15 +72,19 @@ def load_tokenizer(
 ) -> PreTrainedTokenizerBase:
     """Resolve the tokenizer a codec was constructed with; `tokenizer` wins, else `model_name` is downloaded.
 
-    ``revision`` pins the checkpoint; pass it with ``trust_remote_code`` so the remote code that runs is
-    fixed.
+    Together RL catalog aliases (e.g. ``-single-session``, ``-8xb200``) are resolved to their Hugging Face repo ID.
+    ``revision`` pins the checkpoint; pass it with ``trust_remote_code`` so the remote code that runs is fixed.
     """
     if tokenizer is not None:
         return tokenizer
     if model_name is None:
         raise ValueError("Provide model_name or tokenizer")
     return AutoTokenizer.from_pretrained(
-        model_name, use_fast=True, token=hf_token, revision=revision, trust_remote_code=trust_remote_code
+        resolve_hf_model_name(model_name),
+        use_fast=True,
+        token=hf_token,
+        revision=revision,
+        trust_remote_code=trust_remote_code,
     )
 
 
