@@ -23,7 +23,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-import sacrebleu
 from datasets import load_dataset
 from huggingface_hub import hf_hub_download
 
@@ -31,6 +30,13 @@ from post_training_cookbook.distillation.data import sft_rows
 from post_training_cookbook.distillation.evaluate import EvalSet
 from post_training_cookbook.distillation.teacher import TeacherConfig, TeacherOutput, TeacherRequest, generate
 from post_training_cookbook.types import Message
+
+try:
+    import sacrebleu
+except ImportError as exc:
+    raise ImportError(
+        "sacrebleu is required for the translation distillation recipes; run with `uv run --group translation ...`."
+    ) from exc
 
 FLORES_REPO = "DGME/FLORES-200"
 
