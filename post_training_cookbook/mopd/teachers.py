@@ -5,53 +5,74 @@ expert's *training* checkpoint (on a resource with a trainer, a LoRA session can
 a training checkpoint). It never trains. Its only job is to return the log-probability it assigns
 to each token of a student completion, teacher-forced on the student's exact tokens.
 
-:func:`score_with_generator` (the default) reads those log-probabilities from the teacher's
-generator with ``prompt_logprobs=True``, the same inference engine that produced the student's
-sampling log-probabilities, so the per-token difference measures the two policies rather than any
-numeric gap between the trainer and the generator. :func:`score_with_trainer` reads them from the
-trainer's forward-only pass instead, for a teacher session without a generator.
+:func:`score_with_generator` reads those log-probabilities from the teacher's generator with
+``prompt_logprobs=True``, the same inference engine that produced the student's sampling
+log-probabilities, so the per-token difference measures the two policies rather than any numeric
+gap between the trainer and the generator.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 from together.post_training import LoraConfig, ModelResourcesClient, SamplingParams, SessionClient
 
-from post_training_cookbook.custom_loss import compute_logprobs
-from post_training_cookbook.samples import build_cross_entropy_sample, make_prompt
+from post_training_cookbook.multi_lora import create_session_when_free
+from post_training_cookbook.samples import make_prompt
 
-__all__ = ["open_teacher", "score_with_generator", "score_with_trainer"]
+__all__ = ["score_domains", "score_with_generator", "teacher_sessions"]
 
 
-def open_teacher(
+def _stop(session: SessionClient) -> None:
+    try:
+        session.stop()
+    except Exception as exc:  # noqa: BLE001 — teardown is best-effort; stopping the resource covers it
+        print(f"[mopd] WARN stopping session {session.session_id}: {type(exc).__name__}: {exc}", flush=True)
+
+
+@contextmanager
+def teacher_sessions(
     resources: ModelResourcesClient,
+    checkpoints: Mapping[str, str],
     *,
-    name: str,
-    training_checkpoint_id: str,
-    lora_config: LoraConfig | None,
-) -> SessionClient:
-    """Start a frozen teacher session from an expert's training checkpoint.
+    lora_config: LoraConfig | None = None,
+) -> Iterator[dict[str, SessionClient]]:
+    """Open one frozen teacher session per domain (concurrently) and stop them all on exit.
 
-    ``lora_config`` must match the one the expert trained with: a session doesn't inherit its
-    LoRA rank and alpha from the checkpoint. ``load_optimizer=False`` skips the expert's optimizer
-    state, which a teacher never uses. The generator loads the checkpoint's weights when the
-    session starts, so the teacher scores with the expert's weights before any other call.
+    ``lora_config`` must match the one the experts trained with: a session doesn't inherit its LoRA
+    rank and alpha from the checkpoint. ``load_optimizer=False`` skips the expert's optimizer state,
+    which a teacher never uses. Several students can share the same teachers: hold this context once
+    and call :func:`~post_training_cookbook.mopd.train.train_student` for each student.
     """
-    return resources.create_session(
-        display_name=f"teacher-{name}",
-        resume_from_checkpoint_id=training_checkpoint_id,
-        load_optimizer=False,
-        lora_config=lora_config,
-    )
-
-
-def _check_lengths(prompts: Sequence[Sequence[int]], completions: Sequence[Sequence[int]]) -> None:
-    if len(prompts) != len(completions):
-        raise ValueError(f"{len(prompts)} prompts but {len(completions)} completions")
-    for index, (prompt, completion) in enumerate(zip(prompts, completions, strict=True)):
-        if not prompt or not completion:
-            raise ValueError(f"pair {index}: prompt and completion must both be non-empty")
+    teachers: dict[str, SessionClient] = {}
+    try:
+        with ThreadPoolExecutor(max_workers=max(len(checkpoints), 1)) as pool:
+            futures = {
+                name: pool.submit(
+                    create_session_when_free,
+                    resources,
+                    display_name=f"teacher-{name}",
+                    resume_from_checkpoint_id=checkpoint,
+                    load_optimizer=False,
+                    lora_config=lora_config,
+                )
+                for name, checkpoint in checkpoints.items()
+            }
+            errors = []
+            for name, future in futures.items():
+                try:
+                    teachers[name] = future.result()
+                except Exception as exc:  # noqa: BLE001 — stop the teachers that did open, then re-raise
+                    errors.append(exc)
+            if errors:
+                raise errors[0]
+        print("[mopd] teachers " + ", ".join(f"{n}={s.session_id}" for n, s in teachers.items()), flush=True)
+        yield teachers
+    finally:
+        for session in teachers.values():
+            _stop(session)
 
 
 def score_with_generator(
@@ -67,8 +88,11 @@ def score_with_generator(
     ``max_tokens=1``. Entry ``i`` of ``prompt_logprobs`` is the log-probability of input token ``i``
     given the tokens before it, so the completion's scores are the entries from ``len(prompt)`` on.
     """
-    _check_lengths(prompts, completions)
-    inputs = [make_prompt(list(prompt) + list(completion)) for prompt, completion in zip(prompts, completions)]
+    inputs = []
+    for index, (prompt, completion) in enumerate(zip(prompts, completions, strict=True)):
+        if not prompt or not completion:
+            raise ValueError(f"pair {index}: prompt and completion must both be non-empty")
+        inputs.append(make_prompt(list(prompt) + list(completion)))
     kwargs = {"timeout": timeout} if timeout is not None else {}
     results = teacher.generator.sample_batch(
         inputs,
@@ -88,22 +112,16 @@ def score_with_generator(
     return scores
 
 
-def score_with_trainer(
-    teacher: SessionClient,
-    prompts: Sequence[Sequence[int]],
-    completions: Sequence[Sequence[int]],
+def score_domains(
+    teachers: Mapping[str, SessionClient],
+    groups: Mapping[str, tuple[Sequence[Sequence[int]], Sequence[Sequence[int]]]],
     *,
     timeout: float | None = None,
-) -> list[list[float]]:
-    """The teacher's log-probability of every completion token, from its trainer (forward only, no gradients)."""
-    _check_lengths(prompts, completions)
-    samples = [
-        build_cross_entropy_sample(list(prompt) + list(completion), [0.0] * len(prompt) + [1.0] * len(completion))
-        for prompt, completion in zip(prompts, completions)
-    ]
-    slot_logprobs = compute_logprobs(teacher, samples, timeout=timeout)
-    # Slot i predicts token i + 1, so the completion's tokens sit in the last len(completion) slots.
-    return [
-        [float(value) for value in slots[len(prompt) - 1 :]]
-        for prompt, slots in zip(prompts, slot_logprobs, strict=True)
-    ]
+) -> dict[str, list[list[float]]]:
+    """Score every domain's completions with its own teacher, all teachers at once."""
+    with ThreadPoolExecutor(max_workers=max(len(groups), 1)) as pool:
+        futures = {
+            name: pool.submit(score_with_generator, teachers[name], prompts, completions, timeout=timeout)
+            for name, (prompts, completions) in groups.items()
+        }
+        return {name: future.result() for name, future in futures.items()}

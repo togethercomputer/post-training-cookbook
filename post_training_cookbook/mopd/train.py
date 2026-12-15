@@ -20,12 +20,11 @@ tokens, so ``token_frac`` is also the domain's share of the update.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import time
-from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -43,14 +42,14 @@ from together.post_training import (
 
 from post_training_cookbook.codecs import get_codec
 from post_training_cookbook.codecs.base import MessageCodec
-from post_training_cookbook.datasets.registry import PromptExample, build_prompt_example
+from post_training_cookbook.datasets.registry import PromptExample
 from post_training_cookbook.grpo.loop import get_lr_cosine
 from post_training_cookbook.mopd.config import MOPDConfig
 from post_training_cookbook.mopd.distill import Completion, build_distillation_sample, token_advantages
-from post_training_cookbook.mopd.domains import Domain, load_splits
-from post_training_cookbook.mopd.evaluate import EvalItem, build_eval_items, evaluate_session
-from post_training_cookbook.mopd.teachers import open_teacher, score_with_generator, score_with_trainer
-from post_training_cookbook.multi_lora import model_resource, resolve_base_model
+from post_training_cookbook.mopd.domains import Domain, load_splits, render_prompts
+from post_training_cookbook.mopd.evaluate import evaluate_session
+from post_training_cookbook.mopd.teachers import score_domains, teacher_sessions
+from post_training_cookbook.multi_lora import create_session_when_free, model_resource, resolve_base_model
 from post_training_cookbook.run_artifacts import (
     Run,
     checkpoint_if_due,
@@ -61,11 +60,8 @@ from post_training_cookbook.run_artifacts import (
 )
 from post_training_cookbook.samples import make_prompt
 
-load_dotenv(override=True)
+__all__ = ["MOPDResult", "train", "train_student"]
 
-__all__ = ["MOPDResult", "teacher_sessions", "train", "train_student"]
-
-ScoreFn = Callable[..., list[list[float]]]
 _IMPORTANCE_SAMPLING = LossConfig(type="LOSS_TYPE_IMPORTANCE_SAMPLING")
 _EXPORT_PROMPTS_PER_DOMAIN = 2
 
@@ -80,50 +76,14 @@ class MOPDResult:
     inference_checkpoint_id: str | None
 
 
-class _PromptCursor:
-    """Cycles through a domain's prompts, reshuffling (seeded) at every epoch boundary."""
-
-    def __init__(self, examples: Sequence[PromptExample], seed: int) -> None:
-        if not examples:
-            raise ValueError("a domain needs at least one training prompt")
-        self._examples = list(examples)
-        self._seed = seed
-        self._epoch = 0
-        self._order = self._shuffled(0)
-        self._pos = 0
-
-    def _shuffled(self, epoch: int) -> list[int]:
-        return [int(i) for i in np.random.default_rng(self._seed + epoch).permutation(len(self._examples))]
-
-    def take(self, k: int) -> list[PromptExample]:
-        out: list[PromptExample] = []
-        while len(out) < k:
-            if self._pos == len(self._order):
-                self._epoch += 1
-                self._order = self._shuffled(self._epoch)
-                self._pos = 0
-            out.append(self._examples[self._order[self._pos]])
-            self._pos += 1
-        return out
-
-
-def _render(domain: Domain, rows, codec: MessageCodec, config: MOPDConfig) -> tuple[list[PromptExample], int]:
-    examples: list[PromptExample] = []
-    skipped = 0
-    for row in rows:
-        try:
-            examples.append(
-                build_prompt_example(
-                    row,
-                    domain.dataset,
-                    codec,
-                    max_prompt_length=config.max_prompt_length,
-                    max_model_length=config.max_model_length,
-                )
-            )
-        except ValueError:
-            skipped += 1
-    return examples, skipped
+def _prompt_stream(examples: Sequence[PromptExample], seed: int) -> Iterator[PromptExample]:
+    """Yield prompts forever, reshuffling (seeded) at every epoch boundary."""
+    if not examples:
+        raise ValueError("a domain needs at least one training prompt")
+    for epoch in itertools.count():
+        order = np.random.default_rng(seed + epoch).permutation(len(examples))
+        for index in order:
+            yield examples[int(index)]
 
 
 def _lora(rank: int | None, alpha: int | None, dropout: float | None = None) -> LoraConfig | None:
@@ -137,7 +97,7 @@ def _evaluate(
     student: SessionClient,
     codec: MessageCodec,
     domains: Sequence[Domain],
-    eval_items: dict[str, list[EvalItem]],
+    eval_examples: dict[str, list[PromptExample]],
     config: MOPDConfig,
     run: Run,
 ) -> None:
@@ -148,7 +108,7 @@ def _evaluate(
             student,
             codec,
             domain,
-            eval_items[domain.name],
+            eval_examples[domain.name],
             max_sample_tokens=config.max_sample_tokens,
             timeout=config.timeout,
         )
@@ -166,29 +126,13 @@ def _evaluate(
     print(f"[{student.session_id[:8]}] [step {step}] VALIDATION {summary} ({elapsed:.0f}s)", flush=True)
 
 
-def _score_domains(
-    teachers: dict[str, SessionClient],
-    score: ScoreFn,
-    groups: dict[str, tuple[list[list[int]], list[list[int]]]],
-    timeout: float,
-) -> dict[str, list[list[float]]]:
-    """Score every domain's completions with its own teacher, all teachers at once."""
-    with ThreadPoolExecutor(max_workers=max(len(groups), 1)) as pool:
-        futures = {
-            name: pool.submit(score, teachers[name], prompts, completions, timeout=timeout)
-            for name, (prompts, completions) in groups.items()
-        }
-        return {name: future.result() for name, future in futures.items()}
-
-
 def _train_step(
     step: int,
     total_steps: int,
     *,
     student: SessionClient,
     teachers: dict[str, SessionClient],
-    score: ScoreFn,
-    cursors: dict[str, _PromptCursor],
+    cursors: dict[str, Iterator[PromptExample]],
     codec: MessageCodec,
     domains: Sequence[Domain],
     config: MOPDConfig,
@@ -196,7 +140,9 @@ def _train_step(
 ) -> None:
     step_start = time.monotonic()
     batch: list[tuple[Domain, PromptExample]] = [
-        (domain, example) for domain in domains for example in cursors[domain.name].take(config.prompts_per_domain)
+        (domain, example)
+        for domain in domains
+        for example in itertools.islice(cursors[domain.name], config.prompts_per_domain)
     ]
 
     # 1. Sample: the student answers every prompt, samples_per_prompt times.
@@ -209,7 +155,7 @@ def _train_step(
     )
     sample_s = time.monotonic() - t0
 
-    raw: list[dict[str, Any]] = []
+    sampled_by_domain: dict[str, list[tuple[PromptExample, list[int], list[float], bool]]] = {}
     for (domain, example), result in zip(batch, results, strict=True):
         for sequence in result.sequences:
             tokens = [int(token) for token in sequence.tokens]
@@ -218,41 +164,34 @@ def _train_step(
                 continue
             if len(logprobs) != len(tokens):
                 raise RuntimeError(f"generator returned {len(logprobs)} logprobs for {len(tokens)} tokens")
-            raw.append(
-                {
-                    "domain": domain,
-                    "example": example,
-                    "tokens": tokens,
-                    "logprobs": logprobs,
-                    "truncated": sequence.stop_reason == "STOP_REASON_LENGTH",
-                }
+            sampled_by_domain.setdefault(domain.name, []).append(
+                (example, tokens, logprobs, sequence.stop_reason == "STOP_REASON_LENGTH")
             )
-    if not raw:
+    if not sampled_by_domain:
         raise RuntimeError(f"step {step}: the student produced no non-empty completion")
 
     # 2. Score: route each completion to its domain's teacher.
     t0 = time.monotonic()
-    groups: dict[str, tuple[list[list[int]], list[list[int]]]] = {}
-    for item in raw:
-        prompts, completions = groups.setdefault(item["domain"].name, ([], []))
-        prompts.append(item["example"].prompt_tokens)
-        completions.append(item["tokens"])
-    teacher_scores = _score_domains(teachers, score, groups, config.timeout)
+    groups = {
+        name: ([ex.prompt_tokens for ex, _, _, _ in items], [tokens for _, tokens, _, _ in items])
+        for name, items in sampled_by_domain.items()
+    }
+    teacher_scores = score_domains(teachers, groups, timeout=config.timeout)
     teacher_s = time.monotonic() - t0
-    position = dict.fromkeys(groups, 0)
-    completions: list[Completion] = []
-    for item in raw:
-        name = item["domain"].name
-        completions.append(
-            Completion(
-                domain=name,
-                prompt_tokens=item["example"].prompt_tokens,
-                completion_tokens=item["tokens"],
-                student_logprobs=item["logprobs"],
-                teacher_logprobs=teacher_scores[name][position[name]],
-            )
+    completions = [
+        Completion(
+            domain=name,
+            prompt_tokens=example.prompt_tokens,
+            completion_tokens=tokens,
+            student_logprobs=logprobs,
+            teacher_logprobs=t_logprobs,
+            question=example.question,
+            target=example.target,
+            truncated=truncated,
         )
-        position[name] += 1
+        for name, items in sampled_by_domain.items()
+        for (example, tokens, logprobs, truncated), t_logprobs in zip(items, teacher_scores[name], strict=True)
+    ]
 
     # 3. Train: one importance-sampling pass on the per-token distillation advantages.
     samples = [
@@ -277,7 +216,7 @@ def _train_step(
     student.trainer.weights_sync(timeout=config.timeout)
     optim_s = time.monotonic() - t0
 
-    metrics = _step_metrics(raw, completions, codec, domains, config)
+    metrics = _step_metrics(completions, codec, domains, config)
     metrics.update(
         {
             "loss": fb.loss,
@@ -292,7 +231,7 @@ def _train_step(
     )
     logged_step = step + 1
     log_step(run, logged_step, metrics)
-    _export(run, logged_step, raw, completions, codec, domains)
+    _export(run, logged_step, completions, codec, domains)
     kl = " ".join(f"{d.name}={metrics[f'{d.name}/reverse_kl']:.4f}" for d in domains)
     print(
         f"[{student.session_id[:8]}] [step {logged_step}] reverse_kl {kl} | loss={fb.loss:.4f} lr={lr:.2e} "
@@ -302,7 +241,6 @@ def _train_step(
 
 
 def _step_metrics(
-    raw: list[dict[str, Any]],
     completions: list[Completion],
     codec: MessageCodec,
     domains: Sequence[Domain],
@@ -329,24 +267,22 @@ def _step_metrics(
         ),
     }
     for domain in domains:
-        idx = [i for i, c in enumerate(completions) if c.domain == domain.name]
-        if not idx:
+        domain_completions = [c for c in completions if c.domain == domain.name]
+        if not domain_completions:
             continue
-        kl = np.concatenate([completions[i].reverse_kl for i in idx])
-        tokens = sum(len(completions[i].completion_tokens) for i in idx)
+        kl = np.concatenate([c.reverse_kl for c in domain_completions])
+        tokens = sum(len(c.completion_tokens) for c in domain_completions)
         metric_fn = domain.dataset.compute_metric or domain.dataset.compute_reward
-        scores = [
-            float(metric_fn(codec.decode(completions[i].completion_tokens), raw[i]["example"].target)) for i in idx
-        ]
+        scores = [float(metric_fn(codec.decode(c.completion_tokens), c.target)) for c in domain_completions]
         metrics.update(
             {
                 f"{domain.name}/reverse_kl": float(kl.mean()),
                 f"{domain.name}/reverse_kl_per_sequence": float(
-                    np.mean([completions[i].reverse_kl.sum() for i in idx])
+                    np.mean([c.reverse_kl.sum() for c in domain_completions])
                 ),
                 f"{domain.name}/token_frac": tokens / total_tokens,
-                f"{domain.name}/mean_completion_tokens": tokens / len(idx),
-                f"{domain.name}/truncated_rate": float(np.mean([raw[i]["truncated"] for i in idx])),
+                f"{domain.name}/mean_completion_tokens": tokens / len(domain_completions),
+                f"{domain.name}/truncated_rate": float(np.mean([c.truncated for c in domain_completions])),
                 f"{domain.name}/sample_accuracy": float(np.mean(scores)),
             }
         )
@@ -356,7 +292,6 @@ def _step_metrics(
 def _export(
     run: Run,
     step: int,
-    raw: list[dict[str, Any]],
     completions: list[Completion],
     codec: MessageCodec,
     domains: Sequence[Domain],
@@ -367,33 +302,31 @@ def _export(
     entries = []
     for domain in domains:
         seen: list[str] = []
-        for item, completion in zip(raw, completions):
+        for completion in completions:
             if completion.domain != domain.name:
                 continue
-            question = item["example"].question
-            if question not in seen:
+            if completion.question not in seen:
                 if len(seen) == _EXPORT_PROMPTS_PER_DOMAIN:
                     continue
-                seen.append(question)
+                seen.append(completion.question)
             entries.append(
                 {
                     "domain": domain.name,
-                    "prompt": question,
+                    "prompt": completion.question,
                     "completion": codec.decode(completion.completion_tokens),
                     "completion_tokens": len(completion.completion_tokens),
                     "reverse_kl_mean": float(completion.reverse_kl.mean()),
                     "reverse_kl_max": float(completion.reverse_kl.max()),
-                    "truncated": item["truncated"],
+                    "truncated": completion.truncated,
                 }
             )
     (run.dir / f"step_{step:04d}.json").write_text(json.dumps(entries, indent=2))
 
 
-def _check_teachers(config: MOPDConfig, domains: Sequence[Domain]) -> list[str]:
+def _check_teachers(config: MOPDConfig, domains: Sequence[Domain]) -> None:
     names = [domain.name for domain in domains]
     if sorted(names) != sorted(config.teacher_checkpoints):
         raise ValueError(f"teacher_checkpoints {sorted(config.teacher_checkpoints)} must name every domain {names}")
-    return names
 
 
 def _stop(session: SessionClient) -> None:
@@ -401,38 +334,6 @@ def _stop(session: SessionClient) -> None:
         session.stop()
     except Exception as exc:  # noqa: BLE001 — teardown is best-effort; stopping the resource covers it
         print(f"[mopd] WARN stopping session {session.session_id}: {type(exc).__name__}: {exc}", flush=True)
-
-
-@contextmanager
-def teacher_sessions(resources: ModelResourcesClient, config: MOPDConfig) -> Iterator[dict[str, SessionClient]]:
-    """Open one frozen teacher session per domain (concurrently) and stop them all on exit.
-
-    Several students can share the same teachers: hold this context once and call
-    :func:`train_student` for each student, from one thread per student if they should run at once.
-    """
-    teacher_lora = _lora(config.teacher_lora_rank, config.teacher_lora_alpha)
-    teachers: dict[str, SessionClient] = {}
-    try:
-        with ThreadPoolExecutor(max_workers=max(len(config.teacher_checkpoints), 1)) as pool:
-            futures = {
-                name: pool.submit(
-                    open_teacher, resources, name=name, training_checkpoint_id=checkpoint, lora_config=teacher_lora
-                )
-                for name, checkpoint in config.teacher_checkpoints.items()
-            }
-            errors = []
-            for name, future in futures.items():
-                try:
-                    teachers[name] = future.result()
-                except Exception as exc:  # noqa: BLE001 — stop the teachers that did open, then re-raise
-                    errors.append(exc)
-            if errors:
-                raise errors[0]
-        print("[mopd] teachers " + ", ".join(f"{n}={s.session_id}" for n, s in teachers.items()), flush=True)
-        yield teachers
-    finally:
-        for session in teachers.values():
-            _stop(session)
 
 
 def train_student(
@@ -446,30 +347,36 @@ def train_student(
     codec = get_codec(
         resolve_base_model(config), hf_token=os.environ.get("HF_TOKEN"), enable_thinking=config.enable_thinking
     )
-    cursors: dict[str, _PromptCursor] = {}
-    eval_items: dict[str, list[EvalItem]] = {}
+    cursors: dict[str, Iterator[PromptExample]] = {}
+    eval_examples: dict[str, list[PromptExample]] = {}
     for index, domain in enumerate(domains):
         train_rows, test_rows = load_splits(domain)
-        examples, skipped = _render(domain, train_rows, codec, config)
-        cursors[domain.name] = _PromptCursor(examples, seed=domain.seed + index)
-        items, eval_skipped = build_eval_items(
+        examples, skipped = render_prompts(
+            domain,
+            train_rows,
+            codec,
+            max_prompt_length=config.max_prompt_length,
+            max_model_length=config.max_model_length,
+        )
+        cursors[domain.name] = _prompt_stream(examples, seed=domain.seed + index)
+        items, eval_skipped = render_prompts(
             domain,
             test_rows.select(range(min(config.eval_examples_per_domain, len(test_rows)))),
             codec,
             max_prompt_length=config.max_prompt_length,
             max_model_length=config.max_model_length,
         )
-        eval_items[domain.name] = items
+        eval_examples[domain.name] = items
         print(
             f"[mopd] {domain.name}: {len(examples)} training prompts ({skipped} too long), "
             f"{len(items)} monitoring prompts ({eval_skipped} too long)",
             flush=True,
         )
 
-    score: ScoreFn = score_with_generator if config.teacher_scoring == "generator" else score_with_trainer
     total_steps = config.num_steps
     run_dir = claim_run_dir(config, kind="mopd")
-    student = resources.create_session(
+    student = create_session_when_free(
+        resources,
         display_name=config.wandb_run_name or "mopd-student",
         resume_from_checkpoint_id=config.resume_from_checkpoint_id,
         load_optimizer=config.load_optimizer,
@@ -491,14 +398,13 @@ def train_student(
                 )
             )
             if config.eval_interval:
-                _evaluate(0, student, codec, domains, eval_items, config, run)
+                _evaluate(0, student, codec, domains, eval_examples, config, run)
             for step in range(total_steps):
                 _train_step(
                     step,
                     total_steps,
                     student=student,
                     teachers=teachers,
-                    score=score,
                     cursors=cursors,
                     codec=codec,
                     domains=domains,
@@ -516,7 +422,7 @@ def train_student(
                     inference_interval=0,
                 )
                 if config.eval_interval and (last or logged % config.eval_interval == 0):
-                    _evaluate(logged, student, codec, domains, eval_items, config, run)
+                    _evaluate(logged, student, codec, domains, eval_examples, config, run)
             return MOPDResult(
                 run_dir=run.dir,
                 student_session_id=student.session_id,
@@ -529,13 +435,15 @@ def train_student(
 
 def train(config: MOPDConfig, domains: Sequence[Domain]) -> MOPDResult:
     """Run the MOPD fusion stage: open the teachers, distill one student, stop every session."""
+    load_dotenv(override=True)
     _check_teachers(config, domains)
+    teacher_lora = _lora(config.teacher_lora_rank, config.teacher_lora_alpha)
     with (
         model_resource(
             model=config.model,
             model_resources_id=config.model_resources_id,
             num_generator_replicas=config.num_generator_replicas,
         ) as resources,
-        teacher_sessions(resources, config) as teachers,
+        teacher_sessions(resources, config.teacher_checkpoints, lora_config=teacher_lora) as teachers,
     ):
         return train_student(config, domains, resources, teachers)

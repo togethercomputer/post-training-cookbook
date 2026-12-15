@@ -75,7 +75,7 @@ def expert_configs(
     return configs
 
 
-def train_experts(configs: dict[str, GRPOConfig], *, runs_root: Path | str | None = None) -> dict[str, ExpertRun]:
+def train_experts(configs: dict[str, GRPOConfig]) -> dict[str, ExpertRun]:
     """Train every expert concurrently (one thread each) and collect their checkpoints.
 
     An expert that fails does not stop the others; its :class:`ExpertRun` carries the error, and its
@@ -89,7 +89,9 @@ def train_experts(configs: dict[str, GRPOConfig], *, runs_root: Path | str | Non
         }
     results: dict[str, ExpertRun] = {}
     for name, config in configs.items():
-        run_dir = Path(config.run_dir) if config.run_dir else Path(runs_root or "runs") / str(config.wandb_run_name)
+        if not config.run_dir:
+            raise ValueError(f"expert config {name!r} must set run_dir (use expert_configs)")
+        run_dir = Path(config.run_dir)
         results[name] = ExpertRun(
             name=name,
             run_dir=run_dir,
