@@ -8,6 +8,7 @@ from post_training_cookbook.codecs.minimax_m3 import MiniMaxM3Codec
 from post_training_cookbook.codecs.muse_spark import MuseSparkCodec
 from post_training_cookbook.codecs.nemotron_h import Nemotron35Codec, Nemotron35LightningCodec
 from post_training_cookbook.codecs.qwen3_5 import Qwen35Codec
+from post_training_cookbook.codecs.qwen4 import Qwen4Codec
 from post_training_cookbook.types import Message, ToolSpec
 
 __all__ = [
@@ -21,6 +22,7 @@ __all__ = [
     "Nemotron35LightningCodec",
     "PreserveThinkingForkedWarning",
     "Qwen35Codec",
+    "Qwen4Codec",
     "get_codec",
     "parse_completion",
     "resolve_codec_class",
@@ -40,6 +42,7 @@ _CODECS: list[tuple[str, type[MessageCodec]]] = [
     ("qwen3.5", Qwen35Codec),
     ("qwen3.6", Qwen35Codec),
     ("qwen3.8", Qwen35Codec),
+    ("qwen4-35b-a3b", Qwen4Codec),
 ]
 
 
@@ -76,7 +79,8 @@ def get_codec(
 
     Together catalog aliases (e.g. ``-single-session``, ``-8xb200``) resolve to the underlying HF tokenizer repo.
     ``thinking_effort`` is family-specific (``low``/``high``/``max`` for Kimi-K3 and GLM-5,
-    ``low``/``medium``/``high``/``xhigh`` for Muse Spark, ``medium``/``high`` for Nemotron 3.5 Super VL);
+    ``low``/``medium``/``high``/``xhigh`` for Muse Spark, ``medium``/``high`` for Nemotron 3.5 Super VL,
+    ``low``/``high``/``xhigh`` for Qwen4);
     DeepSeek-V4.1 accepts ``low``/``high``/``max`` or a string integer 1-100;
     ``None`` keeps the template default, and families without one reject any value.
     """
