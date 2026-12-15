@@ -12,7 +12,7 @@ once the resource is ready; the resource is stopped when the script exits.
 
 Requires TOGETHER_API_KEY.
 
-Run: uv run python recipes/distillation/screen_languages.py
+Run with ``uv run --group translation python recipes/distillation/screen_languages.py``.
 """
 
 from pathlib import Path

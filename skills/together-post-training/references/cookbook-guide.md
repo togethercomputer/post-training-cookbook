@@ -957,7 +957,7 @@ If you build your own SDK-level loop, the public helpers are `claim_run_dir` (ca
 Run the test suite:
 
 ```bash
-uv run pytest tests/
+uv run --group translation pytest tests/
 ```
 
 Tests cover:

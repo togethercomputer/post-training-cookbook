@@ -2518,13 +2518,13 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "datasets" },
+    { name = "huggingface-hub" },
     { name = "jinja2" },
     { name = "math-verify", extra = ["antlr4-13-2"] },
     { name = "matplotlib" },
     { name = "numpy" },
     { name = "python-dotenv" },
     { name = "pyyaml" },
-    { name = "sacrebleu" },
     { name = "tiktoken" },
     { name = "together" },
     { name = "torch" },
@@ -2546,17 +2546,20 @@ tinker = [
     { name = "tinker-cookbook", extra = ["math-rl"] },
     { name = "together", extra = ["tinker"] },
 ]
+translation = [
+    { name = "sacrebleu" },
+]
 
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=5.0.1,<6" },
+    { name = "huggingface-hub", specifier = "~=2.2" },
     { name = "jinja2", specifier = "~=3.1" },
     { name = "math-verify", extras = ["antlr4-13-2"], specifier = "~=0.9" },
     { name = "matplotlib", specifier = "~=3.10" },
     { name = "numpy", specifier = "~=2.4" },
     { name = "python-dotenv", specifier = "~=1.2" },
     { name = "pyyaml", specifier = "~=6.0" },
-    { name = "sacrebleu", specifier = "~=2.6" },
     { name = "tiktoken", specifier = "~=0.14" },
     { name = "together", specifier = ">=3.3.0,<4" },
     { name = "torch", specifier = "~=2.13" },
@@ -2576,6 +2579,7 @@ tinker = [
     { name = "tinker-cookbook", extras = ["math-rl"], specifier = ">=0.6.1" },
     { name = "together", extras = ["tinker"] },
 ]
+translation = [{ name = "sacrebleu", specifier = "~=2.6" }]
 
 [[package]]
 name = "pre-commit"

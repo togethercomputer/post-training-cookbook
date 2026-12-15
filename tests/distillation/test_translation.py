@@ -10,6 +10,8 @@ import pytest
 
 from post_training_cookbook.distillation.teacher import Spend, TeacherConfig, TeacherOutput
 
+pytest.importorskip("sacrebleu")
+
 # The translation helpers are recipe code (recipes/distillation/ is not a package), so load the file by path.
 _PATH = Path(__file__).resolve().parents[2] / "recipes" / "distillation" / "translation.py"
 _spec = importlib.util.spec_from_file_location("translation", _PATH)
