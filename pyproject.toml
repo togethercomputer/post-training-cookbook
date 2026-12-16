@@ -15,7 +15,7 @@ dependencies = [
     "pyyaml~=6.0",
     "matplotlib~=3.10",
     "torch~=2.13",
-    "tiktoken~=0.14",  # Kimi-K3 checkpoint tokenizer (trust_remote_code)
+    "tiktoken~=0.14",  # Kimi-K3 and Qwen4 checkpoint tokenizers (trust_remote_code)
     "xgrammar~=0.2.9",  # imported (never called) by transformers' check of the Qwen4 checkpoint tokenizer
     "together>=3.3.0,<4",  # Capped: a new SDK major can remove modules the cookbook imports
 ]

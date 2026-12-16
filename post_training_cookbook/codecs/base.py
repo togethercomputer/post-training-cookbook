@@ -185,8 +185,8 @@ class MessageCodec(Protocol):
     ) -> tuple[Message, bool]:
         """Parse an endpoint completion whose server split reasoning from content. Tokenizer-independent.
 
-        Each family decides what may be recovered from the split: the Qwen3.5 codec (Qwen3.5/3.6/3.8,
-        Nemotron 3.5) re-joins the channels and mines them for leaked tool calls; GLM-5 does so only when
+        Each family decides what may be recovered from the split: the nested-XML codecs (Qwen3.5/3.6/3.8,
+        Nemotron 3.5) re-join the channels and mine them for leaked tool calls; GLM-5 does so only when
         content is present, since a content-free completion may never have left the think block its gen
         prompt opened; families whose serving parser never runs a call written in reasoning (such as Qwen4)
         keep ``reasoning`` as reasoning and parse only ``content``.

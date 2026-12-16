@@ -694,6 +694,7 @@ class TestCodecRouting:
             ("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-FP8", Nemotron35LightningCodec),
             ("Qwen/Qwen4-35B-A3B", Qwen4Codec),
             ("Qwen/Qwen4-35B-A3B-FP8", Qwen4Codec),
+            ("Qwen/Qwen4-35B-A3B-single-session", Qwen4Codec),
         ],
     )
     def test_resolves_expected_codec(self, model: str, expected: type[MessageCodec]):
@@ -712,7 +713,7 @@ class TestCodecRouting:
             # Other Nemotron 3.5 models ship their own tokenizers, so they may not route to a Nemotron 3.5 codec.
             "nvidia/NVIDIA-Nemotron-3.5-Nano-30B-A3B-BF16",
             # Only Qwen4-35B-A3B's encoder is checked; another Qwen4 checkpoint may render differently.
-            "Qwen/Qwen4-235B-A22B",
+            "Qwen/Qwen4-Example-1B",
         ],
     )
     def test_unknown_model_rejected(self, model: str):
@@ -743,7 +744,7 @@ class TestCodecRouting:
             full_text = tool_call.rsplit("</tool_call>", 1)[0]
             content, reasoning = "", full_text
 
-        # The Qwen codecs re-join the channels. GLM-5's gen prompt always opens a think block, so a
+        # The Qwen3.5 codecs re-join the channels. GLM-5's gen prompt always opens a think block, so a
         # content-free completion may never have left it and must parse as training parses the sampled turn.
         codec = get_codec(model)
         parses_as_sampled = isinstance(codec, Glm5Codec) and not content
