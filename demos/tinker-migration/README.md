@@ -10,6 +10,13 @@ and `tinker_cookbook` renderers and dataset utilities:
 The scripts use `import together.post_training.tinker as tinker`. This demonstrates
 how Tinker-style training code runs on Together with the Together compatibility shim.
 
+One change from `rl_loop.py`: the GRPO demos send `weights` that are 0 on the prompt
+and 1 on the sampled tokens. The prompt positions hold placeholder targets and zero
+logprobs, and their advantages are 0, so the loss and gradient are the same either way.
+Together reports the sampler-trainer KL, ratio and clip fractions as averages over
+every weighted position, though. Without the mask, the placeholders inflate the KL
+to values above 1 and pull the ratio and clip fractions off.
+
 From the repository root, install the demo dependencies and set your API key:
 
 ```bash

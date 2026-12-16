@@ -119,6 +119,10 @@ def build_datums(
     Arrays are pre-shifted: model_input drops the final sampled token and target_tokens
     start at the first sampled position. Plain lists throughout — Datum coerces them,
     so no torch here.
+
+    The prompt positions carry placeholder targets and zero logprobs, so ``weights``
+    masks them out. The zero advantages already keep them out of the loss, but Together's
+    sampler-trainer metrics (KL, ratio, clip fractions) average over every weighted position.
     """
     datums = []
     ob_len = prompt.length - 1
@@ -129,7 +133,10 @@ def build_datums(
         target_tokens = [0] * ob_len + sequence.tokens
         padded_logprobs = [0.0] * ob_len + sequence.logprobs
         padded_advantages = [0.0] * ob_len + [advantage] * (model_input.length - ob_len)
-        assert model_input.length == len(target_tokens) == len(padded_logprobs) == len(padded_advantages)
+        weights = [0.0] * ob_len + [1.0] * (model_input.length - ob_len)
+        assert (
+            model_input.length == len(target_tokens) == len(padded_logprobs) == len(padded_advantages) == len(weights)
+        )
         datums.append(
             tinker.types.Datum(
                 model_input=model_input,
@@ -137,6 +144,7 @@ def build_datums(
                     "target_tokens": target_tokens,
                     "logprobs": padded_logprobs,
                     "advantages": padded_advantages,
+                    "weights": weights,
                 },
             )
         )

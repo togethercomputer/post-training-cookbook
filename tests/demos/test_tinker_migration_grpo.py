@@ -67,6 +67,7 @@ def test_build_datums_shifts_and_pads_to_the_prompt_boundary(grpo_demo, monkeypa
     assert inputs["target_tokens"] == [0, 0, 0, 10, 11, 12]
     assert inputs["logprobs"] == [0.0, 0.0, 0.0, -0.1, -0.2, -0.3]
     assert inputs["advantages"] == [0.0, 0.0, 0.0, 0.5, 0.5, 0.5]
+    assert inputs["weights"] == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
 
 
 def test_build_datums_rejects_a_sequence_without_logprobs(grpo_demo):
