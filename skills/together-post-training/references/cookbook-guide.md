@@ -36,6 +36,7 @@ post_training_cookbook/
     nested_xml.py    NestedXmlCodec: shared nested-XML tool-call parsing (Qwen3.5, Nemotron 3.5)
     nemotron_h.py    Nemotron35Codec (Nemotron 3.5 Super VL) and Nemotron35LightningCodec (Lightning)
     qwen3_5.py       Qwen35Codec implementation (Qwen3.5, 3.6, and 3.8)
+    qwen4.py         Qwen4Codec implementation (Qwen4-35B-A3B)
     chat_templates/  Forked Jinja templates for preserve_thinking
     __init__.py      get_codec(model_name) factory
   envs/              Multi-turn environment abstractions
@@ -151,8 +152,8 @@ Unknown keys in the YAML file raise `ValueError`.
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `enable_thinking` | `bool \| None` | `None` | On/off switch for the model's `<think>` output. `None` uses the model's default. |
-| `preserve_thinking` | `bool \| None` | `None` | `None` keeps the stock template. `True` keeps `<think>` blocks in history (requires `enable_thinking != False`). `False` strips them; on GLM-5 (as `clear_thinking`), Qwen3.6 and Qwen3.8 it is forwarded to the template, and GLM-5's and Qwen3.8's keep history when the flag is omitted. See [Core concepts: codecs](./concepts.md#codecs). |
-| `thinking_effort` | `str \| None` | `None` | Thinking-effort level for GLM-5 and Kimi-K3 (`low`/`high`/`max`, default `max`) and Muse Spark (`low`/`medium`/`high`/`xhigh`, default `xhigh`). DeepSeek-V4.1 accepts `low`/`high`/`max` (default `high`) or a string integer 1–100. `None` keeps the template default; other families reject any value. |
+| `preserve_thinking` | `bool \| None` | `None` | `None` keeps the stock template. `True` keeps `<think>` blocks in history (requires `enable_thinking != False`). `False` strips them; on GLM-5 (as `clear_thinking`), Qwen3.6, Qwen3.8 and Qwen4 it is forwarded to the template or encoder, and GLM-5's, Qwen3.8's and Qwen4's keep history when the flag is omitted. See [Core concepts: codecs](./concepts.md#codecs). |
+| `thinking_effort` | `str \| None` | `None` | Thinking-effort level for GLM-5 and Kimi-K3 (`low`/`high`/`max`, default `max`) and Muse Spark (`low`/`medium`/`high`/`xhigh`, default `xhigh`). DeepSeek-V4.1 accepts `low`/`high`/`max` (default `high`) or a string integer 1–100, Qwen4 `low`/`high`/`xhigh` (default `high`). `None` keeps the template default; other families reject any value. |
 
 #### Policy objective
 
@@ -300,7 +301,7 @@ config = SFTConfig(
 | `train_on_what` | `str` | `"all_assistant_messages"` | `"all_assistant_messages"` or `"last_assistant_message"`. Use the `TRAIN_ON_ALL` and `TRAIN_ON_LAST` constants exported from `post_training_cookbook.sft.train`; other values are rejected. |
 | `enable_thinking` | `bool \| None` | `None` | On/off switch for the model's `<think>` output. |
 | `preserve_thinking` | `bool \| None` | `None` | `None` keeps the stock template; `True` keeps history reasoning; `False` strips it (see [codecs](./concepts.md#codecs)). |
-| `thinking_effort` | `str \| None` | `None` | Thinking-effort level for GLM-5 and Kimi-K3 (`low`/`high`/`max`, default `max`) and Muse Spark (`low`/`medium`/`high`/`xhigh`, default `xhigh`). DeepSeek-V4.1 accepts `low`/`high`/`max` (default `high`) or a string integer 1–100. `None` keeps the template default; other families reject any value. |
+| `thinking_effort` | `str \| None` | `None` | Thinking-effort level for GLM-5 and Kimi-K3 (`low`/`high`/`max`, default `max`) and Muse Spark (`low`/`medium`/`high`/`xhigh`, default `xhigh`). DeepSeek-V4.1 accepts `low`/`high`/`max` (default `high`) or a string integer 1–100, Qwen4 `low`/`high`/`xhigh` (default `high`). `None` keeps the template default; other families reject any value. |
 | `use_lora` | `bool` | `True` | LoRA vs full-weight. Allowed modes: [supported-models discovery](./sdk-reference.md#supported-models-and-gpu-hardware). See `recipes/sft/no_robots_full.py`. |
 | `lora_rank` | `int \| None` | `None` | LoRA rank when `use_lora=True`. `None` defers to the platform default. |
 | `lora_alpha` | `int \| None` | `None` | LoRA scaling factor when `use_lora=True`. `None` defers to the platform default. |
@@ -654,6 +655,7 @@ message, parse_ok = codec.parse_response(response_tokens)
 - `nvidia-nemotron-3.5-super-vl` → `Nemotron35Codec` (`nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16` and its other precisions). It renders with the checkpoint's own template at a pinned revision and parses the Qwen3.5 XML tool-call body. Thinking is on by default, so SFT on data without reasoning needs `enable_thinking=False`. `thinking_effort="medium"` adds the template's efficient-reasoning hint to the last user message, with thinking on or off, and so splits a multi-turn episode at every user message; `"high"` is the default. To serve a model trained with `"medium"` on the same prompts, chat-completions requests must send `chat_template_kwargs={"medium_effort": true}`; SGLang does not map `reasoning_effort="medium"` to it for this template.
 - `nvidia-nemotron-3.5-lightning` → `Nemotron35LightningCodec` (`nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16` and its other precisions). Same thinking and history flags, tool-call grammar and stop token as Super VL, rendered with Lightning's own tokenizer and template at a pinned revision. Its template has no effort flag, so any `thinking_effort` is rejected. Other Nemotron 3.5 models (Nano) are not supported.
 - `deepseek-v4.1-flash` → `DeepSeekV41Codec` (`deepseek-ai/DeepSeek-V4.1-Flash-1017` and V4.1-Flash). It renders through the release's own chat template from the pinned tokenizer. Only string message content is supported; content blocks and multimodal inputs raise `ValueError`. Thinking defaults to `high` (75); `thinking_effort` accepts `low`/`high`/`max` or a string integer 1–100. Tool loops keep reasoning in history; without tools, use `preserve_thinking=True` to retain earlier turns. Set `enable_thinking=False` for SFT data without reasoning.
+- `qwen4-35b-a3b` → `Qwen4Codec` (`Qwen/Qwen4-35B-A3B` and its FP8 copy). The checkpoint has no root-level Jinja template: the codec loads its Python encoder (`trust_remote_code`, needs `tiktoken` and `xgrammar`) at a pinned revision and renders with it, never with `tokenizer-compat/`, whose ids differ. Every prompt opens with a `Reasoning effort is set to …` system turn: `thinking_effort` takes `low`/`high`/`xhigh` (default `high`) and `enable_thinking=False` renders `off`. History reasoning is kept by default; `preserve_thinking=False` empties it before the last user message. Sampled turns are parsed by control-token ids, so a `<think>` or `<tool_call>` the model writes as text is not a marker.
 
 The registered prefixes in `post_training_cookbook/codecs/__init__.py` are the source of truth. An unrecognized model raises `ValueError`. To add a new model family, implement the `MessageCodec` protocol and register it in `post_training_cookbook/codecs/__init__.py`.
 

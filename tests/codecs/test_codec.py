@@ -19,6 +19,7 @@ from post_training_cookbook.codecs import (
     MuseSparkCodec,
     Nemotron35Codec,
     Nemotron35LightningCodec,
+    Qwen4Codec,
     Qwen35Codec,
     get_codec,
     parse_completion,
@@ -47,6 +48,7 @@ from tests.codecs.test_kimi_k3 import KIMI_K3_SAMPLED_TURNS, KIMI_K3_TOOLS
 from tests.codecs.test_minimax_m3 import MINIMAX_M3_SAMPLED_TURNS, MINIMAX_M3_TOOLS
 from tests.codecs.test_muse_spark import MUSE_SPARK_SAMPLED_TURNS, MUSE_SPARK_TOOLS
 from tests.codecs.test_nemotron_h import NEMOTRON_35_SAMPLED_TURNS, NEMOTRON_35_TOOLS
+from tests.codecs.test_qwen4 import QWEN4_SAMPLED_TURNS, QWEN4_TOOLS
 
 _GLM5 = REFERENCE_MODELS["glm-5"]
 _MODELS = list(REFERENCE_MODELS.values())
@@ -62,6 +64,7 @@ _KEEPS_HISTORY_REASONING: dict[str, bool] = {
     REFERENCE_MODELS["muse-spark"]: True,
     REFERENCE_MODELS["nemotron-3.5"]: False,
     REFERENCE_MODELS["nemotron-3.5-lightning"]: False,
+    REFERENCE_MODELS["qwen4"]: True,
 }
 
 
@@ -281,6 +284,7 @@ _SAMPLED_TURN_FAMILIES = {
     "muse-spark": (MUSE_SPARK_SAMPLED_TURNS, MUSE_SPARK_TOOLS),
     "nemotron-3.5": (NEMOTRON_35_SAMPLED_TURNS, NEMOTRON_35_TOOLS),
     "nemotron-3.5-lightning": (NEMOTRON_35_SAMPLED_TURNS, NEMOTRON_35_TOOLS),
+    "qwen4": (QWEN4_SAMPLED_TURNS, QWEN4_TOOLS),
 }
 
 
@@ -586,6 +590,7 @@ _STOP_TOKENS: dict[str, tuple[str, ...]] = {
     REFERENCE_MODELS["muse-spark"]: ("<|eot|>",),
     REFERENCE_MODELS["nemotron-3.5"]: ("<|im_end|>",),
     REFERENCE_MODELS["nemotron-3.5-lightning"]: ("<|im_end|>",),
+    REFERENCE_MODELS["qwen4"]: ("<|im_end|>",),
 }
 
 
@@ -619,6 +624,7 @@ _THINKING_EFFORTS: dict[str, tuple[tuple[str, ...], str | None]] = {
     REFERENCE_MODELS["nemotron-3.5"]: (("medium", "high"), "high"),
     # Lightning's template has no effort flag.
     REFERENCE_MODELS["nemotron-3.5-lightning"]: ((), None),
+    REFERENCE_MODELS["qwen4"]: (("low", "high", "xhigh"), "high"),
 }
 
 
@@ -686,6 +692,9 @@ class TestCodecRouting:
             ("nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-FP8", Nemotron35Codec),
             ("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", Nemotron35LightningCodec),
             ("nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-FP8", Nemotron35LightningCodec),
+            ("Qwen/Qwen4-35B-A3B", Qwen4Codec),
+            ("Qwen/Qwen4-35B-A3B-FP8", Qwen4Codec),
+            ("Qwen/Qwen4-35B-A3B-single-session", Qwen4Codec),
         ],
     )
     def test_resolves_expected_codec(self, model: str, expected: type[MessageCodec]):
@@ -703,6 +712,8 @@ class TestCodecRouting:
             "zai-org/GLM-5.2",
             # Other Nemotron 3.5 models ship their own tokenizers, so they may not route to a Nemotron 3.5 codec.
             "nvidia/NVIDIA-Nemotron-3.5-Nano-30B-A3B-BF16",
+            # Only Qwen4-35B-A3B's encoder is checked; another Qwen4 checkpoint may render differently.
+            "Qwen/Qwen4-Example-1B",
         ],
     )
     def test_unknown_model_rejected(self, model: str):
@@ -733,7 +744,7 @@ class TestCodecRouting:
             full_text = tool_call.rsplit("</tool_call>", 1)[0]
             content, reasoning = "", full_text
 
-        # The Qwen codecs re-join the channels. GLM-5's gen prompt always opens a think block, so a
+        # The Qwen3.5 codecs re-join the channels. GLM-5's gen prompt always opens a think block, so a
         # content-free completion may never have left it and must parse as training parses the sampled turn.
         codec = get_codec(model)
         parses_as_sampled = isinstance(codec, Glm5Codec) and not content

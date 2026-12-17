@@ -12,8 +12,8 @@ actions). There are two ways to cope, and they make opposite trade-offs:
   the history the model actually sees at inference — faithful, at the cost of more
   (and partly redundant) sequences per conversation.
 - **``preserve_thinking=False``:** strip history reasoning. Same render as ``None``
-  where the stock template already strips. GLM-5 and Qwen3.8 forward it to their
-  template flag (``clear_thinking`` / ``preserve_thinking``), the only way those
+  where the stock template already strips. GLM-5, Qwen3.8 and Qwen4 forward it to their
+  template or encoder flag (``clear_thinking`` / ``preserve_thinking``), the only way those
   templates drop history the default keeps, and Nemotron 3.5 to its
   ``truncate_history_thinking``; Kimi-K3, MiniMax-M3 and Muse Spark strip
   it from the messages before rendering.
@@ -22,8 +22,8 @@ actions). There are two ways to cope, and they make opposite trade-offs:
   default-stripping inference path will not reproduce — use it only when inference
   also preserves thinking, or accept the train/inference mismatch. Templates that
   expose a flag for this (GLM-5's ``clear_thinking``, the ``preserve_thinking``
-  of Qwen3.6 and Qwen3.8, Nemotron 3.5's ``truncate_history_thinking``) are driven natively. Qwen3.5 needs a forked
-  template and says so via ``PreserveThinkingForkedWarning``. Kimi-K3's encoder
+  of Qwen3.6, Qwen3.8 and Qwen4, Nemotron 3.5's ``truncate_history_thinking``) are driven natively.
+  Qwen3.5 needs a forked template and says so via ``PreserveThinkingForkedWarning``. Kimi-K3's encoder
   and the MiniMax-M3 and Muse Spark templates render reasoning in every turn they are given, so
   ``None`` and ``True`` render identically, and ``False`` drops it from the
   messages first (``strip_history_reasoning``).
@@ -31,8 +31,8 @@ actions). There are two ways to cope, and they make opposite trade-offs:
 ``enable_thinking`` is the orthogonal on/off switch for thinking at all;
 ``preserve_thinking=True`` implies it, and a family whose template cannot turn
 thinking off (GLM-5, Muse Spark) rejects ``False``. ``thinking_effort`` picks a family's
-reasoning-budget level where the template has one (GLM-5, Kimi-K3, Muse Spark, Nemotron 3.5 Super VL); ``None``
-keeps the template default, and families without the setting reject any value.
+reasoning-budget level where the template has one (GLM-5, Kimi-K3, Muse Spark, Nemotron 3.5 Super VL,
+Qwen4); ``None`` keeps the template default, and families without the setting reject any value.
 """
 
 from __future__ import annotations
@@ -185,11 +185,11 @@ class MessageCodec(Protocol):
     ) -> tuple[Message, bool]:
         """Parse an endpoint completion whose server split reasoning from content. Tokenizer-independent.
 
-        Each family decides what may be recovered from the split: the Qwen codecs re-join the channels
-        and mine them for leaked tool calls; GLM-5 does so only when content is present, since a
-        content-free completion may never have left the think block its gen prompt opened; families
-        whose serving parser never runs a call written in reasoning keep ``reasoning`` as reasoning and
-        parse only ``content``.
+        Each family decides what may be recovered from the split: the nested-XML codecs (Qwen3.5/3.6/3.8,
+        Nemotron 3.5) re-join the channels and mine them for leaked tool calls; GLM-5 does so only when
+        content is present, since a content-free completion may never have left the think block its gen
+        prompt opened; families whose serving parser never runs a call written in reasoning (such as Qwen4)
+        keep ``reasoning`` as reasoning and parse only ``content``.
         """
         ...
 

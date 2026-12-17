@@ -33,6 +33,7 @@ REFERENCE_MODELS: dict[str, str] = {
     "muse-spark": "meta-models/Muse-Spark-Open-816B-A42B",
     "nemotron-3.5": "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16",
     "nemotron-3.5-lightning": "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+    "qwen4": "Qwen/Qwen4-35B-A3B",
 }
 
 # GLM-5.3's and Muse Spark's templates have no thinking-off mode, so their codecs reject it.
