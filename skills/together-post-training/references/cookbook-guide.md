@@ -2,7 +2,7 @@
 
 The Post Training Cookbook (`post_training_cookbook`) provides high-level training recipes on top of the Together Post Training SDK. It handles dataset loading, tokenization, reward computation, sample construction, training loops, and logging, so you can focus on choosing the right model, dataset, and hyperparameters.
 
-**Contents:** [Project structure](#project-structure) · [GRPO configuration](#grpo-configuration) · [SFT configuration](#sft-configuration) · [DPO configuration](#dpo-configuration) · [Built-in datasets](#built-in-datasets) · [Adding a custom dataset](#adding-a-custom-dataset) · [Recipes](#recipes) · [Tokenization with codecs](#tokenization-with-codecs) · [Multi-turn environments](#multi-turn-environments) · [Multi-LoRA / shared model resources](#multi-lora--shared-model-resources) · [Utility functions](#utility-functions) · [Run artifacts](#run-artifacts) · [Tests](#tests)
+**Contents:** [Project structure](#project-structure) · [GRPO configuration](#grpo-configuration) · [SFT configuration](#sft-configuration) · [DPO configuration](#dpo-configuration) · [Built-in datasets](#built-in-datasets) · [Adding a custom dataset](#adding-a-custom-dataset) · [Recipes](#recipes) · [Curriculum learning](#curriculum-learning) · [Tokenization with codecs](#tokenization-with-codecs) · [Multi-turn environments](#multi-turn-environments) · [Multi-LoRA / shared model resources](#multi-lora--shared-model-resources) · [Utility functions](#utility-functions) · [Run artifacts](#run-artifacts) · [Tests](#tests)
 
 ---
 
@@ -10,6 +10,10 @@ The Post Training Cookbook (`post_training_cookbook`) provides high-level traini
 
 ```
 post_training_cookbook/
+  curriculum/        Curriculum learning for single-turn GRPO
+    sampler.py       Buckets; Uniform/Schedule/Adaptive samplers (checkpointable)
+    config.py        CurriculumConfig (GRPOConfig.curriculum)
+    evaluate.py      evaluate_checkpoints, paired_difference
   grpo/              GRPO config and training loops
     config.py        GRPOConfig dataclass
     train.py         train_single_turn() and train_multi_turn() entry points
@@ -165,6 +169,7 @@ Unknown keys in the YAML file raise `ValueError`.
 | `loss_agg_type` | `str` | `"GRPO_LOSS_AGGREGATION_TYPE_FIXED_HORIZON"` | GRPO-only loss aggregation. Use the full enum names: `GRPO_LOSS_AGGREGATION_TYPE_FIXED_HORIZON`, `GRPO_LOSS_AGGREGATION_TYPE_TOKEN_MEAN`, or `GRPO_LOSS_AGGREGATION_TYPE_SEQUENCE_MEAN`. |
 | `ratio_type` | `str` | `"GRPO_LOSS_RATIO_TYPE_TOKEN"` | GRPO-only importance-ratio granularity. `GRPO_LOSS_RATIO_TYPE_SEQUENCE` is the GSPO path. |
 | `routing_replay` | `bool` | `False` | Capture and replay generator MoE routing for training samples. |
+| `curriculum` | `CurriculumConfig \| None` | `None` | Single-turn only. Choose each prompt's difficulty bucket (the dataset's `bucket_fn`/`buckets`) uniformly, by a fixed schedule, or adaptively. See [Curriculum learning](#curriculum-learning). |
 | `dro_beta` | `float \| None` | `None` | Required when `loss="dro"`; rejected otherwise. |
 
 Set `routing_replay=True` to capture MoE expert routing during sampling and forward
@@ -525,6 +530,9 @@ DATASETS["my_dataset"] = DatasetConfig(
 | `compute_metric` | `Callable[[str, Any], float] \| None` | Optional separate accuracy metric (for validation). Falls back to `compute_reward` when `None`. |
 | `filter_fn` | `Callable[[dict], bool] \| None` | Optional row filter (return `True` to keep). |
 | `few_shot_messages` | `list[dict[str, str]]` | Few-shot examples prepended to every prompt. |
+| `load_fn` | `Callable[[], Dataset \| DatasetDict] \| None` | Load rows from anywhere instead of the Hub. A `Dataset` is shuffled and split like a Hub split; a `DatasetDict` with `train`/`test` is used as is (for a held-out set that must not mix with training). |
+| `bucket_fn` | `Callable[[dict], str] \| None` | A row's difficulty bucket. Needed by `GRPOConfig.curriculum`; validation then logs `val/accuracy/<bucket>`. |
+| `buckets` | `tuple[str, ...]` | Training buckets, easiest first. Validation rows may carry other labels (held-out levels). |
 
 ### 3. Create a recipe
 
@@ -574,6 +582,7 @@ Recipes are self-contained Python scripts. Each one creates a config object and 
 | DeepMath Lv5 GRPO | `recipes/grpo/deepmath-lv5.py` | `train_single_turn` | DeepMath filtered to difficulty ≤ 5 (the easier subset). |
 | Game of 24 GRPO | `recipes/grpo/game24.py` | `train_single_turn` | Arithmetic puzzle solving. |
 | Tool-use game GRPO | `recipes/grpo/tool_use_game.py` | `train_multi_turn` | Multi-turn tool use against a toy environment. |
+| Curriculum: Countdown | `recipes/curriculum/countdown.py` | `train_single_turn` | Difficulty ladder (3-6 numbers), uniform vs target-only vs adaptive curriculum on one resource, paired evaluation. |
 | DeepMath GRPO (shared resource) | `recipes/grpo/deepmath_shared.py` | `train_single_turn` | Multi-LoRA tenant: attach to a resource someone else provisioned. |
 | DeepMath GRPO sweep | `recipes/grpo/deepmath_sweep.py` | `train_single_turn` | Multi-LoRA owner: LR sweep, all arms on one shared resource. |
 | No Robots SFT | `recipes/sft/no_robots.py` | `post_training_cookbook.sft.train.train` | Instruction-following via supervised learning. |
@@ -612,6 +621,42 @@ uv run python recipes/grpo/gsm8k.py
 9. **Logging.** Logs metrics to Weights & Biases and writes per-step completion JSON when `export_samples=True`. The full set of metrics, including the `fb/`-prefixed ones returned by the service, is documented in the [metrics reference](./metrics.md).
 
 ---
+
+## Curriculum learning
+
+`post_training_cookbook.curriculum` chooses which difficulty bucket each single-turn GRPO prompt comes from. The reason to care: a group whose `group_size` answers all pass or all fail has zero advantage and trains nothing (`zero_variance_skip_ratio` counts them), but still costs its rollouts.
+
+### Workflow
+
+1. **Bucket**: set `DatasetConfig.bucket_fn` and `buckets` (easiest first): a label you trust, or a generator's difficulty knob (`datasets.reasoning_gym.reasoning_gym_dataset(task, levels, held_out_levels=..., train_levels=...)`). Screen the ladder with an untrained LoRA session on the training resource (the base model): pass rates should fall level by level, and the hardest training level should not be all-fail or all-pass.
+2. **Check prompt length per bucket.** `train_single_turn` drops rows whose prompt exceeds `max_prompt_length`; if that empties a bucket, `Buckets` raises `empty buckets`. Larger instances have longer prompts.
+3. **Train**: `GRPOConfig(curriculum=CurriculumConfig(policy=...))`.
+4. **Evaluate**: `evaluate.evaluate_checkpoints(resources, {label: training_checkpoint_id or None}, rows, ds_cfg, codec, ...)` scores every model on the same rows with several samples each; `paired_difference(a, b)` gives the mean difference, bootstrap CI and p-value over items.
+
+### `CurriculumConfig`
+
+| Field | Default | Policy | Description |
+|---|---|---|---|
+| `policy` | `"adaptive"` | all | `"uniform"`, `"schedule"` or `"adaptive"`. |
+| `seed` | `0` | all | Bucket draws and within-bucket order. |
+| `floor` | `0.05` | schedule, adaptive | Probability every bucket keeps each step. `len(buckets) * floor` must be <= 1. |
+| `weighting` | `"rows"` | uniform | `"rows"`: buckets in proportion to size (an ordinary shuffled run). `"buckets"`: equal shares. |
+| `schedule` | `"gaussian"` | schedule | `"gaussian"` (centre at bucket `(t/T)**beta * (K-1)`, width `sigma`), `"cosine"` (easy-first to hard-first weights), `"step"` (bucket k during the k-th slice of the run). |
+| `sigma`, `beta` | `0.5`, `0.5` | schedule | Gaussian width (buckets) and speed (`beta < 1` leaves easy buckets sooner). |
+| `schedule_steps` | `None` | schedule | Steps the schedule spans; `None` = the whole run. |
+| `lr` | `0.5` | adaptive | Moving-average weight of a bucket's newest reward (its groups' mean absolute advantage). Lower it for small batches: at 16 prompts per step a bucket's reward rests on a few groups. |
+| `temperature` | `0.3` | adaptive | Softmax temperature over scores divided by the best score. |
+
+Every sampler is seeded and its full state (cursors, RNG, scores) is saved with training checkpoints as the checkpoint's `data_state`, so a resumed run continues the same curriculum; the buckets, policy and batch size must match. Step logs carry `curriculum/prob/<bucket>`, `curriculum/drawn/<bucket>`, `curriculum/mean_bucket`, and for adaptive `curriculum/score/<bucket>` and `curriculum/reward_mean/<bucket>`. Validation logs `val/accuracy/<bucket>` for every label in the validation rows, including held-out levels. Not supported: multi-turn and async collection.
+
+### What we measured (`recipes/curriculum/countdown.py`, Nemotron 3.5 Lightning)
+
+LoRA r32, 16 prompts x 8 samples, 60 steps, thinking on, 8,192-token budget. Countdown with 3-6 numbers, target 6 (solved ~30% at base at T=1), 7 held out.
+
+- **Thinking on.** With thinking off, Lightning answers reasoning-gym puzzles on impulse (their prompts say "no other text") and fails even 3-number Countdown. With thinking on, almost every failure is running out of the token budget, not a wrong answer.
+- **Every arm** gained 12.5-28 points on every level, including the held-out 7 numbers.
+- **Adaptive** cut 3-number problems to about 7% of draws (floor 5%) within a few steps and spent most draws on 5-6 numbers; over the run about half its groups were zero-variance (.50 and .52 for two seeds), against .65 and .60 for uniform, whose share rose as easy levels saturated. Accuracy was within noise of uniform mixing (two seeds each), because the target was already learnable. Training on the ladder was at least as good as training on the target alone.
+- **Noise:** two seeds of the same arm differed by 5 points on the target; single-sample validation curves are noisier still. Use `evaluate_checkpoints` with 4+ samples per item, paired tests, and more than one seed.
 
 ## Tokenization with codecs
 

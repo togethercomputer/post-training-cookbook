@@ -27,6 +27,7 @@ export WANDB_API_KEY=...      # optional
 - `notebooks/grpo_example.ipynb` — GRPO training on GSM8K
 - `notebooks/sft_example.ipynb` — Supervised fine-tuning
 - `notebooks/multi_lora_example.ipynb` — Multi-LoRA: two adapter sessions sharing one model resource
+- `notebooks/curriculum_example.ipynb` — Curriculum learning: measuring difficulty, the three sampling policies, and what we measured (runs offline)
 
 Add a notebook kernel with `uv sync --locked --group notebooks`, then open the file in an IDE.
 
@@ -72,6 +73,9 @@ uv run python recipes/dpo/helpsteer3.py
 uv run --group translation python recipes/distillation/screen_languages.py
 uv run --group translation python recipes/distillation/lao_from_kimi_k31_pro.py
 uv run --group translation python recipes/distillation/multilingual_from_kimi_k31_pro.py
+
+# Curriculum learning: difficulty ladder, uniform vs target-only vs adaptive curriculum (needs --group curriculum)
+uv run --group curriculum python recipes/curriculum/countdown.py
 
 # Multi-teacher on-policy distillation: three GRPO experts distilled into one student, on one resource
 uv run python recipes/mopd/math_ifeval_game24.py
@@ -122,6 +126,18 @@ The translation recipes use `--group translation` to install SacreBLEU for chrF+
 
 `math_ifeval_game24.py` runs all four on one resource and stops it on exit. In our run (made before the advantage clip was added) the student came within 1.5 points of each expert on its own domain (math 77.8 vs 79.0, instruction following 92.9 vs 94.4, Game of 24 89.5 vs 90.3), in an estimated 100 minutes of GPU time (about $122 at $72/h). The instruction-following expert learned to game one constraint and the student inherited it, so read your experts' outputs before you distill them.
 
+## Curriculum learning
+
+`post_training_cookbook/curriculum/` decides which difficulty level each GRPO prompt comes from. GRPO only learns from a group whose answers disagree: when all 8 answers to a prompt pass, or all fail, the group's advantages are zero and its rollouts train nothing (`zero_variance_skip_ratio` counts them). A curriculum spends rollouts where the model solves problems some of the time, and moves up as it improves.
+
+1. **Bucket the data by difficulty.** Give the dataset a `bucket_fn` and its `buckets`, easiest first. `datasets/reasoning_gym.py` builds such a ladder from any [reasoning-gym](https://github.com/open-thought/reasoning-gym) task with a difficulty knob, plus harder levels that only appear in the held-out split. Check the ladder with the model you will train: its pass rate should fall level by level.
+2. **Pick a policy.** Set `GRPOConfig(curriculum=CurriculumConfig(policy=...))`. `"uniform"` mixes levels in proportion to their size (the usual run, with per-level metrics). `"schedule"` moves from easy to hard on a fixed Gaussian, cosine or step schedule (E2H, [Parashar et al.](https://arxiv.org/abs/2506.06632)). `"adaptive"` scores each level by the mean absolute advantage of its latest groups and samples levels with a softmax over the scores (SEC, [Chen et al.](https://arxiv.org/abs/2505.14970)), so mastered levels fade out and harder ones come in as the model improves. The sampler's state is saved with training checkpoints, `curriculum/*` metrics show the mix every step, and validation reports `val/accuracy/<bucket>`.
+3. **Evaluate fairly.** `evaluate.evaluate_checkpoints` scores every checkpoint on the same held-out rows with several samples each, and `paired_difference` tests arm-vs-arm differences over items. Single-sample validation curves are too noisy for a few-point effect.
+
+Install reasoning-gym with `uv sync --group curriculum`. `recipes/curriculum/countdown.py` trains three arms concurrently on one Nemotron 3.5 Lightning resource (three LoRA sessions) with identical budgets, on Countdown with 3 to 6 numbers (6 is the target, 7 is held out): `uniform`, `target` (6-number problems only) and `adaptive`. It then scores every model on the same 300 fresh problems.
+
+In our run (LoRA rank 32, 16 prompts x 8 samples, 60 steps, about 2 hours), every arm gained 12.5 to 27 points on every level, including 7-number problems no arm trained on. The adaptive curriculum cut 3-number problems to about 7% of each batch (its floor is 5%) within a few steps and spent most of each batch on 5 and 6 numbers, and wasted fewer rollouts than uniform mixing: over the run, half its groups had no signal, against about two thirds of uniform's. Its accuracy was within noise of uniform's: the base model already solves 6-number problems about 30% of the time, so the target is learnable on its own. Training on the whole ladder was at least as good as training on the target alone.
+
 ## Deploy a trained model
 
 Each inference checkpoint registers its weights in the model registry. Serve them on Dedicated Model Inference:
@@ -158,5 +174,5 @@ See [`skills/README.md`](skills/README.md) for details.
 ## Tests
 
 ```bash
-uv run --group translation pytest tests/
+uv run --group translation --group curriculum pytest tests/
 ```

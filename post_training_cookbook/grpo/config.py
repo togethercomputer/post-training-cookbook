@@ -22,6 +22,7 @@ from post_training_cookbook.config import (
     validate_resource_timeouts,
     validate_resume,
 )
+from post_training_cookbook.curriculum.config import CurriculumConfig
 
 PolicyLoss = Literal["ppo", "grpo", "cispo", "dppo", "dro", "importance_sampling"]
 
@@ -227,6 +228,10 @@ class GRPOConfig:
     # Capture generator MoE routing and forward its keys with training samples.
     routing_replay: bool = False
 
+    # Single-turn only. None trains on rows in shuffled order. Set it to choose each prompt's
+    # difficulty bucket (the dataset's ``bucket_fn``/``buckets``) by a schedule or adaptively.
+    curriculum: CurriculumConfig | None = None
+
     # Multi-turn only (ignored for single-turn; max_turns=None means single-turn mode)
     max_turns: int | None = None
     episodes_per_task: int = 1
@@ -247,6 +252,11 @@ class GRPOConfig:
             self.overlong_buffer_len = self.max_sample_tokens // 8
         if self.groups_in_flight is None:
             self.groups_in_flight = self.batch_size
+        if isinstance(self.curriculum, dict):
+            # from_yaml hands the nested block over as a mapping.
+            self.curriculum = CurriculumConfig(**self.curriculum)
+        if self.curriculum is not None and self.max_turns is not None:
+            raise ValueError("curriculum is only supported by single-turn training")
 
         # from_yaml does not enforce annotations, so the integer knobs a malformed
         # config would otherwise break deep inside a request are checked here.

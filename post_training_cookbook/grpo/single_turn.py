@@ -19,6 +19,7 @@ from together.post_training import (
 )
 
 from post_training_cookbook.codecs.base import MessageCodec
+from post_training_cookbook.curriculum.sampler import CurriculumSampler
 from post_training_cookbook.datasets.registry import DatasetConfig, PromptExample, build_prompt_example
 from post_training_cookbook.grpo.batching import oversample_until_kept
 from post_training_cookbook.grpo.config import GRPOConfig
@@ -299,17 +300,28 @@ def make_single_turn_collector(
     run: Run,
     *,
     data_progress: DataProgress,
+    curriculum: CurriculumSampler | None = None,
 ) -> CollectSamplesFn:
     """Build the per-step ``collect_samples`` closure for single-turn GRPO.
 
     When ``config.max_sampling_attempts > 1``, each step keeps drawing batches
     until ``config.batch_size`` groups have non-trivial advantages or the cap
     is reached (DAPO §3.2 dynamic sampling).
+
+    With a ``curriculum``, batches come from the curriculum sampler instead of
+    ``data_progress``, and every scored group (zero-variance ones included) is
+    reported back to it with :meth:`CurriculumSampler.observe` before the step trains.
     """
 
     def collect_samples(step: int, session: SessionClient) -> tuple[list[Sample], dict[str, Any]]:
+        observed_rows: list[int] = []
+        observed_rewards: list[list[float]] = []
+        if curriculum is not None:
+            curriculum.set_step(step)
+
         def draw_batch() -> list[_PromptOutcome]:
-            batch_rows = train_dataset.select(data_progress.draw_batch())
+            indices = curriculum.draw_batch() if curriculum is not None else data_progress.draw_batch()
+            batch_rows = train_dataset.select(indices)
             prompt_examples = [
                 build_prompt_example(
                     row,
@@ -321,7 +333,10 @@ def make_single_turn_collector(
                 )
                 for row in batch_rows
             ]
-            return _sample_and_score_prompts(prompt_examples, session, codec=codec, ds_cfg=ds_cfg, config=config)
+            outcomes = _sample_and_score_prompts(prompt_examples, session, codec=codec, ds_cfg=ds_cfg, config=config)
+            observed_rows.extend(indices)
+            observed_rewards.extend([sc.reward for sc in o.scored_group] for o in outcomes)
+            return outcomes
 
         outcomes, attempts = oversample_until_kept(
             draw_batch,
@@ -329,6 +344,11 @@ def make_single_turn_collector(
             target=config.batch_size,
             max_attempts=config.max_sampling_attempts,
         )
+
+        curriculum_log: dict[str, Any] = {}
+        if curriculum is not None:
+            curriculum.observe(observed_rows, observed_rewards)
+            curriculum_log = curriculum.metrics()
 
         all_advantages = [o.advantages for o in outcomes]
         zero_variance_skipped_groups, identical_nonzero_skipped_groups = skip_counts(all_advantages)
@@ -341,7 +361,7 @@ def make_single_turn_collector(
                 f"had non-zero reward variance (attempts={attempts})",
                 flush=True,
             )
-            return [], {}
+            return [], curriculum_log
 
         samples = [
             sample
@@ -358,7 +378,7 @@ def make_single_turn_collector(
                 f"zero-variance, attempts={attempts})",
                 flush=True,
             )
-            return [], {}
+            return [], curriculum_log
 
         export_samples(
             run,
@@ -379,6 +399,7 @@ def make_single_turn_collector(
             target=str(keepers[0].prompt_example.target),
         )
 
+        step_log.update(curriculum_log)
         if config.max_sampling_attempts > 1:
             step_log["dynamic_sampling/attempts"] = attempts
             step_log["dynamic_sampling/total_groups_sampled"] = total_groups
@@ -414,6 +435,7 @@ def run_validation(
     val_accuracy_scores: list[float] = []
     val_rewards: list[float] = []
     val_response_lengths: list[int] = []
+    val_buckets: list[str | None] = []
     val_questions: list[str] = []
     val_completions: list[list[str]] = []
     val_completion_rewards: list[list[float]] = []
@@ -442,7 +464,7 @@ def run_validation(
     )
 
     val_config = replace(config, routing_replay=False)
-    for prompt_example, result in zip(prompt_examples, results):
+    for row, prompt_example, result in zip(val_dataset, prompt_examples, results):
         sequences = result.sequences
         if not sequences:
             val_questions.append(prompt_example.question)
@@ -468,6 +490,7 @@ def run_validation(
         reward = scored.raw_reward
         accuracy = metric_fn(decoded, prompt_example.target)
         val_accuracy_scores.append(accuracy)
+        val_buckets.append(ds_cfg.bucket_fn(row) if ds_cfg.bucket_fn is not None else None)
         val_rewards.append(reward)
         val_response_lengths.append(scored.trainable_length)
         val_questions.append(prompt_example.question)
@@ -480,6 +503,10 @@ def run_validation(
     val_mean_len = float(np.mean(val_response_lengths)) if val_response_lengths else 0.0
     val_elapsed = time.monotonic() - val_start
 
+    bucket_accuracy: dict[str, float] = {}
+    for bucket in dict.fromkeys(b for b in val_buckets if b is not None):
+        scores = [a for a, b in zip(val_accuracy_scores, val_buckets, strict=True) if b == bucket]
+        bucket_accuracy[f"val/accuracy/{bucket}"] = float(np.mean(scores))
     log_step(
         run,
         step,
@@ -488,6 +515,7 @@ def run_validation(
             "val/reward_mean": float(np.mean(val_rewards)) if val_rewards else 0.0,
             "val/mean_response_length": val_mean_len,
             "val/elapsed_seconds": val_elapsed,
+            **bucket_accuracy,
         },
     )
 

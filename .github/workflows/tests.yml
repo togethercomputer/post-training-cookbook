@@ -33,4 +33,4 @@ jobs:
             pyproject.toml
 
       - name: Run tests
-        run: uv run --locked --group dev --group translation pytest tests -v
+        run: uv run --locked --group dev --group translation --group curriculum pytest tests -v

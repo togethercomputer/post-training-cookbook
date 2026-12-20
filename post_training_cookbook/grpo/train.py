@@ -15,6 +15,7 @@ from pathlib import Path
 
 from post_training_cookbook.codecs import get_codec
 from post_training_cookbook.config import optimizer_config_from
+from post_training_cookbook.curriculum.sampler import Buckets, CurriculumSampler
 from post_training_cookbook.datasets.registry import (
     DATASETS,
     filter_by_prompt_length,
@@ -23,13 +24,14 @@ from post_training_cookbook.datasets.registry import (
 from post_training_cookbook.envs.base import EnvFactory, Task
 from post_training_cookbook.grpo.async_loop import async_training_loop
 from post_training_cookbook.grpo.config import GRPOConfig
+from post_training_cookbook.grpo.data_progress import fingerprint_data
 from post_training_cookbook.grpo.loop import training_loop
 from post_training_cookbook.grpo.multi_turn import (
     make_multi_turn_collector,
     run_multi_turn_validation,
     run_multi_turn_validation_async,
 )
-from post_training_cookbook.grpo.resume import load_resume_point, start_progress
+from post_training_cookbook.grpo.resume import ResumePoint, load_resume_point, start_progress
 from post_training_cookbook.grpo.single_turn import make_single_turn_collector, run_validation
 from post_training_cookbook.multi_lora import resolve_base_model, training_session_from
 from post_training_cookbook.run_artifacts import claim_run_dir, track_run
@@ -77,9 +79,16 @@ def train_single_turn(config: GRPOConfig) -> Path | None:
     steps_per_epoch = len(train_dataset) // config.batch_size
     total_steps = config.num_steps if config.num_steps is not None else steps_per_epoch * config.num_epochs
 
-    start_step, data_progress = start_progress(
-        config, resume, kind="single_turn", size=len(train_dataset), rows=train_dataset
-    )
+    curriculum = None
+    if config.curriculum is not None:
+        curriculum = _build_curriculum(config, ds_cfg, train_dataset, total_steps)
+        start_step = _start_curriculum(config, resume, curriculum, rows=train_dataset)
+        # The sampler owns the data position; DataProgress is unused but keeps one collector signature.
+        data_progress = start_progress(config, None, kind="single_turn", size=len(train_dataset), rows=())[1]
+    else:
+        start_step, data_progress = start_progress(
+            config, resume, kind="single_turn", size=len(train_dataset), rows=train_dataset
+        )
     if start_step >= total_steps:
         print(f"Already completed {start_step} steps (target {total_steps}); no training needed")
         return None
@@ -100,9 +109,15 @@ def train_single_turn(config: GRPOConfig) -> Path | None:
         ) as session,
         track_run(config, run_dir=run_dir, kind="grpo-single-turn", session=session, total_steps=total_steps) as run,
     ):
-        run = replace(run, snapshot_data_state=data_progress.snapshot)
+        if curriculum is not None:
+            fingerprint = _curriculum_fingerprint(config, resume, train_dataset)
+            run = replace(
+                run, snapshot_data_state=lambda: {"curriculum": curriculum.snapshot(), "fingerprint": fingerprint}
+            )
+        else:
+            run = replace(run, snapshot_data_state=data_progress.snapshot)
         collect_samples = make_single_turn_collector(
-            config, ds_cfg, train_dataset, codec, run, data_progress=data_progress
+            config, ds_cfg, train_dataset, codec, run, data_progress=data_progress, curriculum=curriculum
         )
 
         validate = None
@@ -119,6 +134,41 @@ def train_single_turn(config: GRPOConfig) -> Path | None:
 
         training_loop(total_steps, collect_samples, session, config, run, validate, start_step=start_step)
     return run_dir
+
+
+def _build_curriculum(config: GRPOConfig, ds_cfg, train_dataset, total_steps: int) -> CurriculumSampler:
+    """Bucket the training rows with the dataset's ``bucket_fn`` and build the configured sampler."""
+    if ds_cfg.bucket_fn is None or not ds_cfg.buckets:
+        raise ValueError(f"curriculum needs the dataset {config.dataset!r} to set bucket_fn and buckets")
+    labels = [ds_cfg.bucket_fn(row) for row in train_dataset]
+    buckets = Buckets.from_labels(labels, ds_cfg.buckets)
+    sizes = ", ".join(f"{name}={len(rows)}" for name, rows in zip(buckets.names, buckets.rows, strict=True))
+    print(f"Curriculum: {config.curriculum.policy} over {len(buckets.names)} buckets ({sizes})")
+    return config.curriculum.build(buckets, batch_size=config.batch_size, total_steps=total_steps)
+
+
+def _curriculum_fingerprint(config: GRPOConfig, resume: ResumePoint | None, rows) -> str | None:
+    if resume is None and not config.training_checkpoint_interval:
+        return None
+    return fingerprint_data(rows)
+
+
+def _start_curriculum(config: GRPOConfig, resume: ResumePoint | None, curriculum: CurriculumSampler, *, rows) -> int:
+    """Restore the sampler from the checkpoint's data state; return the step to start from."""
+    if resume is None:
+        return 0
+    state = resume.data_state
+    if "curriculum" not in state:
+        raise ValueError(
+            "The training checkpoint was saved without a curriculum, so this run cannot continue it with one; "
+            "use load_optimizer=False to start a new run from the weights"
+        )
+    if state["fingerprint"] != fingerprint_data(rows):
+        raise ValueError(
+            "Training rows differ from the checkpointed run; dataset contents and order must stay the same"
+        )
+    curriculum.restore(state["curriculum"])
+    return resume.step
 
 
 def train_multi_turn(
