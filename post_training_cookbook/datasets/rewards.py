@@ -234,7 +234,8 @@ def boxed_numeric_reward(prediction: str, target: str) -> float:
 
 
 def extract_hash_answer(text: str) -> str | None:
-    match = re.search(r"####\s*([-+]?\d+(?:\.\d+)?)", text)
+    # GSM8K uses thousands separators. Don't accept just the prefix of a malformed number.
+    match = re.search(r"####\s*([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?!\d|[.,]\d)", text)
     if match:
         return match.group(1)
     return None

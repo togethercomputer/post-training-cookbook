@@ -29,6 +29,16 @@ class TestGsm8kReward:
     def test_correct_hash_format(self):
         assert gsm8k_reward("#### 42", "42") == 1.0
 
+    def test_hash_answer_with_thousands_separators(self):
+        assert gsm8k_reward("#### 1,080", "1080") == 1.0
+        assert gsm8k_reward("#### 1,080", "1") == 0.0
+        assert gsm8k_reward("#### 109,200,000", "109200000") == 1.0
+        assert gsm8k_reward("#### -1,234.50", "-1234.5") == 1.0
+
+    def test_malformed_grouping_is_not_a_number_or_its_prefix(self):
+        assert gsm8k_reward("#### 1,08", "108") == 0.0
+        assert gsm8k_reward("#### 1,08", "1") == 0.0
+
     def test_correct_boxed_format(self):
         assert gsm8k_reward("\\boxed{42}", "42") == 1.0
 
