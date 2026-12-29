@@ -33,7 +33,9 @@ better". How the ladder is mixed made no difference: adaptive and a fixed easy-t
 landed within noise of uniform. The reason is the target's difficulty: the base model already solves
 6-number problems about 30% of the time at temperature 1, so few target-only groups are all-wrong and
 the target is learnable on its own. The adaptive curriculum did waste fewer rollouts: over the run, half
-its groups had no signal, against about two thirds of uniform's.
+its groups had no signal, against about two thirds of uniform's. Estimated time and cost at $88/h
+(two generator replicas): training about 2 hours (the arms run concurrently; the slowest finished in
+120 minutes) and evaluation about 15 minutes, about $200 in all.
 
 Requires TOGETHER_API_KEY and ``uv sync --group curriculum`` (reasoning-gym). The resource is stopped
 when the script exits, even on error.
@@ -43,6 +45,7 @@ Run: uv run --group curriculum python recipes/curriculum/countdown.py
 
 import os
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -62,8 +65,11 @@ from post_training_cookbook.run_artifacts import latest_checkpoint_ref
 load_dotenv(override=True)
 
 MODEL = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B"
+RUN_PREFIX = "curriculum-countdown"
 RUN_STAMP = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-RUNS_ROOT = Path("runs") / f"curriculum-countdown-{RUN_STAMP}"
+RUNS_ROOT = Path("runs") / f"{RUN_PREFIX}-{RUN_STAMP}"
+WANDB_PROJECT = os.environ.get("WANDB_PROJECT")
+WANDB_GROUP = f"{RUN_PREFIX}-{RUN_STAMP}"
 LORA_RANK, LORA_ALPHA = 32, 64
 
 # The difficulty ladder, easiest first: reasoning-gym config overrides per level.
@@ -86,6 +92,7 @@ def countdown(train_levels=None):
 DATASETS["countdown-ladder"] = countdown()
 DATASETS["countdown-n6"] = countdown(train_levels=["n6"])
 
+# `model` stays unset: every arm attaches to the shared resource, which defines the base model.
 base = GRPOConfig(
     dataset="countdown-ladder",
     # Lightning reasons in a <think> block by default. With thinking off it answers Countdown on
@@ -109,8 +116,8 @@ base = GRPOConfig(
     validation_interval=10,
     training_checkpoint_interval=10,
     timeout=1800.0,
-    wandb_project=os.environ.get("WANDB_PROJECT"),
-    wandb_group=f"curriculum-countdown-{RUN_STAMP}",
+    wandb_project=WANDB_PROJECT,
+    wandb_group=WANDB_GROUP,
 )
 
 ARMS = {
@@ -121,18 +128,18 @@ ARMS = {
 
 
 def arm_config(name: str, model_resources_id: str) -> GRPOConfig:
-    from dataclasses import replace
-
     return replace(
         base,
         model_resources_id=model_resources_id,
         run_dir=str(RUNS_ROOT / name),
-        wandb_run_name=f"countdown-{name}",
+        wandb_run_name=f"{RUN_PREFIX}-{name}",
         **ARMS[name],
     )
 
 
 if __name__ == "__main__":
+    # Two generator replicas: three sessions sample answers of up to 8,192 tokens every step.
+    # On exit the resource is stopped with force=True.
     with model_resource(model=MODEL, num_generator_replicas=2) as resources:
         rid = resources.model_resources_id
 
