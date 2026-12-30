@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
-from datasets import Dataset, load_dataset
+from datasets import Dataset, DatasetDict, load_dataset
 
 from post_training_cookbook.codecs.base import MessageCodec
 from post_training_cookbook.datasets.ifeval import IFEVAL_FUNC_NAMES, ifeval_reward, parse_ground_truth
@@ -21,6 +21,18 @@ from post_training_cookbook.datasets.rewards import (
 
 @dataclass
 class DatasetConfig:
+    """How to load a GRPO dataset, turn a row into a prompt and score a completion.
+
+    Rows come from the Hugging Face Hub (``hf_name``/``hf_config``/``hf_split``) unless ``load_fn``
+    is set. ``load_fn`` returns either one ``Dataset``, which :func:`load_grpo_dataset` shuffles and
+    splits like a Hub split, or a ``DatasetDict`` with ``train`` and ``test`` splits used as they are
+    (for a held-out set that must not mix with training, such as harder out-of-distribution levels).
+
+    ``bucket_fn`` labels a row with its difficulty bucket and ``buckets`` lists the training buckets
+    from easiest to hardest; a curriculum (``GRPOConfig.curriculum``) needs both, and validation then
+    reports accuracy per bucket. Validation rows may carry labels outside ``buckets`` (held-out levels).
+    """
+
     hf_name: str
     hf_config: str | None
     hf_split: str
@@ -30,6 +42,9 @@ class DatasetConfig:
     compute_metric: Callable[[str, Any], float] | None = None
     filter_fn: Callable[[dict], bool] | None = None
     few_shot_messages: list[dict[str, str]] = field(default_factory=list)
+    load_fn: Callable[[], Dataset | DatasetDict] | None = None
+    bucket_fn: Callable[[dict], str] | None = None
+    buckets: tuple[str, ...] = ()
 
 
 class PromptExample(NamedTuple):
@@ -158,7 +173,17 @@ def load_grpo_dataset(
     num_val: int = 0,
     seed: int = 0,
 ) -> tuple[Dataset, Dataset | None]:
-    if cfg.hf_config:
+    if cfg.load_fn is not None:
+        loaded = cfg.load_fn()
+        if isinstance(loaded, DatasetDict):
+            train, val = loaded["train"], loaded["test"]
+            if cfg.filter_fn:
+                train, val = train.filter(cfg.filter_fn), val.filter(cfg.filter_fn)
+            train = train.shuffle(seed=seed).select(range(min(num_train, len(train))))
+            val = val.shuffle(seed=seed).select(range(min(num_val, len(val))))
+            return train, (val if len(val) else None)
+        ds = loaded
+    elif cfg.hf_config:
         ds = load_dataset(cfg.hf_name, cfg.hf_config)[cfg.hf_split]
     else:
         ds = load_dataset(cfg.hf_name)[cfg.hf_split]

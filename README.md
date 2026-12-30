@@ -27,6 +27,7 @@ export WANDB_API_KEY=...      # optional
 - `notebooks/grpo_example.ipynb` — GRPO training on GSM8K
 - `notebooks/sft_example.ipynb` — Supervised fine-tuning
 - `notebooks/multi_lora_example.ipynb` — Multi-LoRA: two adapter sessions sharing one model resource
+- `notebooks/curriculum_example.ipynb` — Curriculum learning: measuring difficulty, the three sampling policies, and what we measured (runs offline)
 
 Add a notebook kernel with `uv sync --locked --group notebooks`, then open the file in an IDE.
 
@@ -76,6 +77,9 @@ uv run --group translation python recipes/distillation/multilingual_from_kimi_k3
 # Multi-teacher on-policy distillation: three GRPO experts distilled into one student, on one resource
 uv run python recipes/mopd/math_ifeval_game24.py
 
+# Curriculum learning: a Countdown difficulty ladder, uniform vs target-only vs adaptive curriculum on one resource
+uv run --group curriculum python recipes/curriculum/countdown.py
+
 # Hosted-model eval (no training)
 uv run python recipes/serverless_eval/gsm8k.py
 uv run python recipes/serverless_eval/tool_use_game.py
@@ -100,27 +104,15 @@ Multi-turn (tool use, interactive environments):
 
 ## Distillation
 
-`post_training_cookbook/distillation/` trains a student on a stronger teacher's outputs (off-policy, sequence-level distillation). The teacher only needs a chat-completions endpoint, so it can be any serverless model, including one with a different tokenizer from the student.
-
-The translation recipes use `--group translation` to install SacreBLEU for chrF++ scoring.
-
-1. **Find a gap.** Score teacher and student on the same held-out items: `teacher_outputs` + `score_answered` for the teacher, `evaluate_student` for the student (an untrained LoRA session is the base model). `screen_languages.py` does this for 11 low-resource languages.
-2. **Generate teacher data.** `teacher.generate` calls the teacher concurrently, appends every result to a JSONL cache (an interrupted run resumes, a rerun is free), retries failures on the next run, and stops at `TeacherConfig.budget_usd`. List several API keys in `api_key_envs` to add their rate limits together.
-3. **Filter and mix.** `data.sft_rows` turns outputs into chat rows, dropping failed, truncated, empty and filter-rejected outputs and counting why. `data.mix` combines sets. Mix in teacher data for what the student already does well: trained on Lao alone, Qwen3.8-27B started answering Thai prompts in Lao.
-4. **Train.** `train.train(config, rows)` runs cross-entropy SFT on the assistant turn, on a resource with no generator replica, and saves an inference checkpoint at the last step that registers the adapter. To evaluate the student, deploy that checkpoint with [Dedicated Model Inference](https://docs.together.ai/docs/dedicated-endpoints/configs) and score it there. It renders every row before provisioning, so a bad dataset fails before anything bills, and stops the resource on exit.
-
-`recipes/distillation/translation.py` holds the FLORES-200 pieces the recipes use: prompts, script and echo filters, eval items, chrF++, script rate, and source sentences that never overlap the test split. For another task, write your own module like it, with your requests, filters and `EvalSet.metrics`; the package itself is task-independent. In our run, `lao_from_kimi_k31_pro.py` took Qwen3.8-27B from 5.5 to 44.3 chrF++ on Lao (Kimi-K3.1-Pro: 47.5) while keeping its Thai.
+`post_training_cookbook/distillation/` trains a student on a stronger teacher's outputs (off-policy, sequence-level). The teacher can be any serverless chat model, even one with a different tokenizer. `teacher.generate` calls it with a resumable cache and a budget, `data.sft_rows` filters and formats the outputs, and `train.train` runs SFT and saves an inference checkpoint. `lao_from_kimi_k31_pro.py` took Qwen3.8-27B from 5.5 to 44.3 chrF++ on Lao (Kimi-K3.1-Pro: 47.5) while keeping its Thai. The translation recipes need `--group translation`.
 
 ## Multi-teacher on-policy distillation
 
-`post_training_cookbook/mopd/` trains one GRPO expert per domain, then distills them all into one student (multi-teacher on-policy distillation, MOPD). The student answers prompts from every domain, and each answer is scored token by token by the expert for that prompt's domain. Every expert, teacher and the student is a LoRA session on the same model resource, so they share a tokenizer and one set of GPUs; Qwen3.8-27B allows 5 sessions, so up to 4 teachers.
+`post_training_cookbook/mopd/` trains one GRPO expert per domain, then distills them into one student: each of the student's answers is scored token by token by its domain's expert. Experts, teachers and student are all LoRA sessions on one model resource. `math_ifeval_game24.py` runs the whole pipeline; its student came within 1.5 points of each expert on its own domain, at an estimated $122.
 
-1. **Describe the domains.** A `Domain` is a name (its teacher's routing key), a `DatasetConfig` with the prompt format and reward, and train/test split sizes. Every stage shuffles with the same seed, so test rows never reach training. `default_domains()` returns math (DeepMath-103K), instruction following (RLVR-IFEval, `datasets/ifeval.py`) and Game of 24.
-2. **Train the experts.** `experts.expert_configs` turns one `GRPOConfig` into an attached config per domain, and `experts.train_experts` runs them concurrently with `train_single_turn`. Each saves training checkpoints; set `checkpoint_interval` so a failed run can continue.
-3. **Distill.** `train.train(config, domains)` opens one frozen teacher session per domain from the experts' training checkpoints (`MOPDConfig.teacher_checkpoints`; `teacher_lora_rank`/`teacher_lora_alpha` must equal the experts' settings), then trains a fresh student: it samples, each teacher scores its domain's answers with `prompt_logprobs`, and one importance-sampling `forward_backward` trains on advantage = teacher logprob − student logprob per token, clipped to ±`advantage_clip` (5 by default, following [Ma et al.](https://arxiv.org/abs/2606.30406); `advantage/clipped_frac` in `metrics.jsonl` shows how often it fires). The loss sums over tokens, so long-answer domains get a larger share of each update; `<domain>/token_frac` in `metrics.jsonl` shows the split. To train several students against the same teachers, hold `teachers.teacher_sessions` and call `train.train_student` once per student.
-4. **Evaluate.** `evaluate.evaluate_test_splits` scores each model, loaded from its training checkpoint, on every domain's test split, retrying session creation while stopped sessions still hold their slots.
+## Curriculum learning
 
-`math_ifeval_game24.py` runs all four on one resource and stops it on exit. In our run (made before the advantage clip was added) the student came within 1.5 points of each expert on its own domain (math 77.8 vs 79.0, instruction following 92.9 vs 94.4, Game of 24 89.5 vs 90.3), in an estimated 100 minutes of GPU time (about $122 at $72/h). The instruction-following expert learned to game one constraint and the student inherited it, so read your experts' outputs before you distill them.
+`post_training_cookbook/curriculum/` chooses which difficulty bucket each GRPO prompt comes from, so rollouts go where the model solves problems some of the time (groups that all pass or all fail train nothing). Give the dataset a `bucket_fn` and `buckets`, then set `GRPOConfig(curriculum=CurriculumConfig(policy="uniform" | "schedule" | "adaptive"))`. `countdown.py` compares uniform, target-only and adaptive training on one Nemotron 3.5 Lightning resource. Every arm gained 12.5 to 27 points, and the adaptive curriculum wasted fewer rollouts but was not more accurate. It needs `--group curriculum`.
 
 ## Deploy a trained model
 
@@ -158,5 +150,5 @@ See [`skills/README.md`](skills/README.md) for details.
 ## Tests
 
 ```bash
-uv run --group translation pytest tests/
+uv run --group translation --group curriculum pytest tests/
 ```
